@@ -1,0 +1,13 @@
+# Theme derived from the project's OKLCH design tokens (converted to hex):
+#   background oklch(0.985 0.008 85) · text oklch(0.24 0.025 220)
+#   primary oklch(0.42 0.06 195)
+[theme]
+base = "light"
+primaryColor = "#1C5757"
+backgroundColor = "#FDFAF4"
+secondaryBackgroundColor = "#F3F0E9"
+textColor = "#112227"
+font = "sans serif"
+
+[server]
+maxUploadSize = 50
