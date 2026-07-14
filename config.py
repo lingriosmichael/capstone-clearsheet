@@ -22,3 +22,30 @@ MAX_BAR_CATEGORIES = 15     # top-N categories shown in bar charts
 # --- Type system -------------------------------------------------------------
 # The final types a user can assign in the review step.
 FINAL_TYPES = ["number", "date", "category", "text", "boolean"]
+
+# --- Data cleaning -------------------------------------------------------------
+MIN_ROWS_FOR_CLEANING = 10  # below this, skip sentinel/typo detection entirely
+
+SENTINEL_TOKENS = frozenset({
+    "", "n/a", "na", "n.a.", "none", "null", "nil", "nan",
+    "unknown", "unk", "-", "--", "?", "??", "tbd", "missing",
+    "not available", "not applicable",
+    "999", "-999", "9999", "-9999",
+})
+SENTINEL_MAX_SHARE = 0.5  # skip a column if a token is >50% of it (likely real data)
+
+TYPO_SIMILARITY_THRESHOLD = 0.84         # difflib.SequenceMatcher.ratio() cutoff
+TYPO_MAX_VARIANT_COUNT = 3               # only flag variants occurring this rarely
+TYPO_MAX_VARIANT_FREQUENCY_RATIO = 0.10  # variant must be <=10% as frequent as canonical
+TYPO_MIN_CANONICAL_COUNT = 5             # canonical value needs enough occurrences
+TYPO_MAX_UNIQUE_VALUES = 50              # only scan columns this small
+
+DATE_AMBIGUITY_MIN_EVIDENCE = 2  # rows needed on each side to call a date column's format "mixed"
+
+RANGE_VIOLATION_MAX_SHARE = 0.1           # violators must be a small minority
+RANGE_VIOLATION_MIN_MAJORITY_SHARE = 0.9  # the dominant sign must be at least this common
+PERCENTAGE_NAME_HINTS = ("pct", "percent", "rate", "ratio")
+
+CONSISTENCY_ABS_TOLERANCE = 0.01
+CONSISTENCY_REL_TOLERANCE = 0.01       # 1% relative tolerance, for float rounding
+CONSISTENCY_MAX_VIOLATION_SHARE = 0.5  # if most rows "violate", the rule is probably mismatched, not the data
