@@ -15,6 +15,7 @@ import streamlit as st
 import ai
 import charts
 import config
+import merge
 import profiling
 import theme
 
@@ -41,6 +42,15 @@ DEFAULTS = {
     "custom_chart_count": 0,
     "custom_kpis": [],       # user-added scorecard specs
     "custom_kpi_count": 0,
+    # --- Merge Tables (optional detour off Review) ---
+    "show_merge": False,        # whether Review is currently showing the merge panel
+    "df_right": None,           # second uploaded DataFrame, pre-merge
+    "merge_file_hash": None,
+    "merge_key_suggestions": [],
+    "merge_join_type": "inner",
+    "merge_stats": None,        # last computed merge.merge_frames() stats
+    "merge_preview_df": None,   # merged frame, pending user confirmation
+    "_primary_upload_size": 0,  # bytes, for the combined-size check
 }
 
 
@@ -83,8 +93,12 @@ with st.sidebar:
 # --------------------------------------------------------------------------- #
 # STEP 1 — Upload
 # --------------------------------------------------------------------------- #
-def read_upload(uploaded) -> pd.DataFrame | None:
-    """Read CSV/XLSX with friendly errors. Returns None on failure."""
+def read_upload(uploaded, key_prefix: str = "primary") -> pd.DataFrame | None:
+    """Read CSV/XLSX with friendly errors. Returns None on failure.
+
+    key_prefix distinguishes widget keys / session-state targets when this
+    is called for a second (merge) upload alongside the primary one.
+    """
     size_mb = uploaded.size / (1024 * 1024)
     if size_mb > config.MAX_FILE_MB:
         st.error(
@@ -94,7 +108,8 @@ def read_upload(uploaded) -> pd.DataFrame | None:
         return None
 
     raw = uploaded.getvalue()
-    st.session_state.file_hash = hashlib.md5(raw).hexdigest()
+    hash_key = "file_hash" if key_prefix == "primary" else "merge_file_hash"
+    st.session_state[hash_key] = hashlib.md5(raw).hexdigest()
 
     try:
         if uploaded.name.lower().endswith(".csv"):
@@ -110,6 +125,7 @@ def read_upload(uploaded) -> pd.DataFrame | None:
                     "This workbook has multiple sheets — which one should "
                     "we analyze?",
                     xls.sheet_names,
+                    key=f"{key_prefix}_sheet_select",
                 )
             df = pd.read_excel(xls, sheet_name=sheet)
     except Exception:
@@ -172,6 +188,7 @@ def step_upload() -> None:
         if st.button("Continue to review →", type="primary",
                      use_container_width=True):
             with st.spinner("Analyzing your data…"):
+                st.session_state._primary_upload_size = uploaded.size
                 st.session_state.df_raw = df
                 st.session_state.profile = profiling.profile_dataframe(df)
                 st.session_state.ai_review = ai.review_schema(
@@ -188,6 +205,10 @@ def step_upload() -> None:
 # STEP 2 — Review & approve
 # --------------------------------------------------------------------------- #
 def step_review() -> None:
+    if st.session_state.show_merge:
+        step_merge_panel()
+        return
+
     st.markdown(theme.stepper(2), unsafe_allow_html=True)
     st.markdown(
         theme.page_header(
@@ -227,6 +248,10 @@ def step_review() -> None:
         },
         key="schema_editor_widget",
     )
+
+    if st.button("🔗 Merge another table into this data"):
+        st.session_state.show_merge = True
+        st.rerun()
 
     col_back, col_go = st.columns([1, 3])
     with col_back:
@@ -288,6 +313,159 @@ def step_review() -> None:
                 for k in [k for k in st.session_state if k.startswith("toggle_")]:
                     del st.session_state[k]
             st.session_state.step = 3
+            st.rerun()
+
+
+# --------------------------------------------------------------------------- #
+# STEP 2 (detour) — Merge in a second table
+# --------------------------------------------------------------------------- #
+def _clear_merge_state() -> None:
+    st.session_state.show_merge = False
+    st.session_state.df_right = None
+    st.session_state.merge_file_hash = None
+    st.session_state.merge_key_suggestions = []
+    st.session_state.merge_stats = None
+    st.session_state.merge_preview_df = None
+
+
+def step_merge_panel() -> None:
+    st.markdown(theme.stepper(2), unsafe_allow_html=True)
+    st.markdown(
+        theme.page_header(
+            "Optional", "Merge in another table",
+            "Bring in a second file and join it to your working data on a "
+            "shared column.",
+        ),
+        unsafe_allow_html=True,
+    )
+
+    if st.button("← Cancel and return to review"):
+        _clear_merge_state()
+        st.rerun()
+
+    df_left = st.session_state.df_raw
+
+    uploaded = st.file_uploader(
+        "Second file to merge in", type=["csv", "xlsx"], key="merge_uploader"
+    )
+    if uploaded is None:
+        return
+
+    if not merge.check_combined_size(
+        st.session_state._primary_upload_size, uploaded.size
+    ):
+        st.error(
+            f"Combined size of both files exceeds {config.MAX_COMBINED_MB} MB "
+            "— try a smaller second file."
+        )
+        return
+
+    df_right = read_upload(uploaded, key_prefix="merge")
+    if df_right is None:
+        return
+    st.session_state.df_right = df_right
+
+    st.success(
+        f"Loaded second table: **{len(df_right):,} rows × "
+        f"{len(df_right.columns)} columns**."
+    )
+    st.dataframe(df_right.head(config.MAX_SHEET_PREVIEW), use_container_width=True)
+
+    suggestions = merge.suggest_join_keys(df_left, df_right)
+    st.session_state.merge_key_suggestions = suggestions
+    left_cols, right_cols = list(df_left.columns), list(df_right.columns)
+    left_default, right_default = (
+        (suggestions[0]["left"], suggestions[0]["right"]) if suggestions
+        else (left_cols[0], right_cols[0])
+    )
+
+    col_l, col_r = st.columns(2)
+    with col_l:
+        left_key = st.selectbox(
+            "Left key column (your working data)", left_cols,
+            index=left_cols.index(left_default), key="merge_left_key_widget",
+        )
+    with col_r:
+        right_key = st.selectbox(
+            "Right key column (new table)", right_cols,
+            index=right_cols.index(right_default), key="merge_right_key_widget",
+        )
+
+    if suggestions:
+        with st.expander("Why these columns?"):
+            for s in suggestions:
+                tag = ("exact name match" if s["exact_name_match"]
+                       else f"{s['overlap_pct']:.0%} value overlap")
+                st.write(f"- **{s['left']}** ↔ **{s['right']}** ({tag})")
+
+    join_type = st.radio(
+        "Join type", ["inner", "left"], horizontal=True,
+        key="merge_join_type_widget",
+        help="Inner keeps only matched rows. Left keeps every row from your "
+             "working data, filling unmatched columns with blanks.",
+    )
+
+    if st.button("Preview merge", type="primary"):
+        with st.spinner("Merging tables…"):
+            try:
+                merged, stats = merge.merge_frames(
+                    df_left, df_right, left_key, right_key, join_type
+                )
+            except Exception:
+                st.error(
+                    "We couldn't merge these tables — check that the key "
+                    "columns you picked make sense and try again."
+                )
+                return
+            st.session_state.merge_preview_df = merged
+            st.session_state.merge_stats = stats
+
+    stats = st.session_state.merge_stats
+    if stats is not None:
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.markdown(theme.kpi_card("Rows (yours)", f"{stats['rows_left']:,}"),
+                        unsafe_allow_html=True)
+        with c2:
+            st.markdown(theme.kpi_card("Rows (new table)", f"{stats['rows_right']:,}"),
+                        unsafe_allow_html=True)
+        with c3:
+            st.markdown(theme.kpi_card("Rows matched", f"{stats['rows_matched']:,}"),
+                        unsafe_allow_html=True)
+        with c4:
+            st.markdown(theme.kpi_card("Rows unmatched", f"{stats['rows_unmatched']:,}"),
+                        unsafe_allow_html=True)
+
+        if stats["grew"]:
+            st.warning(
+                "This merge increased your row count — one or more keys "
+                "matched multiple times on the other side (a many-to-many "
+                "join). Double-check your key choice."
+            )
+        if stats["dtype_coerced"]:
+            st.warning(
+                "The key columns had different data types (e.g. text vs "
+                "number) and were converted to match before merging. Review "
+                "the preview below for accuracy."
+            )
+
+        st.dataframe(
+            st.session_state.merge_preview_df.head(20), use_container_width=True
+        )
+
+        if st.button("Confirm merge and rebuild review →", type="primary",
+                     use_container_width=True):
+            with st.spinner("Rebuilding your review…"):
+                merged_df = st.session_state.merge_preview_df
+                st.session_state.df_raw = merged_df
+                st.session_state.profile = profiling.profile_dataframe(merged_df)
+                st.session_state.ai_review = ai.review_schema(
+                    API_KEY, st.session_state.profile
+                )
+                st.session_state.schema_editor = build_schema_editor(
+                    st.session_state.profile, st.session_state.ai_review
+                )
+                _clear_merge_state()
             st.rerun()
 
 

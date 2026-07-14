@@ -11,6 +11,7 @@ GROQ_MAX_RETRIES = 1  # retries after a failed/unparseable response
 
 # --- File handling -----------------------------------------------------------
 MAX_FILE_MB = 50
+MAX_COMBINED_MB = 50     # combined size cap when merging a second table in
 SAMPLE_ROWS = 5          # rows sent to the LLM as a data sample
 MAX_SHEET_PREVIEW = 200  # rows shown in the upload preview
 
