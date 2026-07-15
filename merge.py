@@ -73,20 +73,56 @@ def suggest_join_keys(df_left: pd.DataFrame, df_right: pd.DataFrame,
     return (exact + others)[:max_candidates]
 
 
+def _normalize_join_key(series: pd.Series) -> pd.Series:
+    """Stringify a join key for comparison while preserving missing values
+    as real NaN (not the strings "None"/"nan"), so pd.merge's native
+    null-never-matches-null behavior prevents blank keys from cross-matching.
+    Non-missing values are normalized so "1001", "1001.0", 1001 compare equal.
+    """
+    missing = series.isna()
+    out = series.astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+    return out.mask(missing)
+
+
 def coerce_join_columns(left: pd.Series, right: pd.Series
                          ) -> tuple[pd.Series, pd.Series, bool]:
     """Align dtypes so pd.merge doesn't silently drop matches (e.g. an
     int64 key vs an object "007" key). Returns (left, right, coerced)."""
     if pd.api.types.is_numeric_dtype(left) and pd.api.types.is_numeric_dtype(right):
         return left, right, False
-    if left.dtype == object and right.dtype == object:
-        return left.astype(str).str.strip(), right.astype(str).str.strip(), False
+    both_object = left.dtype == object and right.dtype == object
+    return _normalize_join_key(left), _normalize_join_key(right), not both_object
 
-    def _to_str(s: pd.Series) -> pd.Series:
-        s = s.astype(str).str.strip()
-        return s.str.replace(r"\.0$", "", regex=True)
 
-    return _to_str(left), _to_str(right), True
+def _pick_merge_suffix(left_columns: list[str], right_columns: list[str],
+                        key_col: str, base: str = "_right") -> str:
+    """Return a right-side suffix for `.merge(..., suffixes=("", suffix))`
+    that produces zero duplicate column names in the final merged frame —
+    even across chained merges where an earlier merge's suffix (e.g.
+    "name_right") could collide with this merge's freshly-suffixed column.
+    Probes base, base2, base3, ... deterministically."""
+    overlap = (set(left_columns) & set(right_columns)) - {key_col}
+    suffix, i = base, 1
+    while True:
+        right_final = [c + suffix if c in overlap else c
+                       for c in right_columns if c != key_col]
+        final_cols = list(left_columns) + right_final
+        if len(final_cols) == len(set(final_cols)):
+            return suffix
+        i += 1
+        suffix = f"{base}{i}"
+
+
+def _pick_temp_key_name(left_columns: list[str], right_columns: list[str],
+                         base: str = "_merge_key") -> str:
+    """Return a temp join-key column name guaranteed absent from both
+    frames' real columns, probing base, base_1, base_2, ... deterministically."""
+    existing = set(left_columns) | set(right_columns)
+    name, i = base, 1
+    while name in existing:
+        name = f"{base}_{i}"
+        i += 1
+    return name
 
 
 def merge_frames(df_left: pd.DataFrame, df_right: pd.DataFrame,
@@ -103,20 +139,32 @@ def merge_frames(df_left: pd.DataFrame, df_right: pd.DataFrame,
         df_left[left_on], df_right[right_on]
     )
 
+    key_col = _pick_temp_key_name(list(df_left.columns), list(df_right.columns))
+
     left_work = df_left.copy()
     right_work = df_right.copy()
-    left_work["_merge_key"] = left_key.values
-    right_work["_merge_key"] = right_key.values
-    if right_on != "_merge_key":
+    left_work[key_col] = left_key.values
+    right_work[key_col] = right_key.values
+    if right_on != key_col:
         right_work = right_work.drop(columns=[right_on])
 
-    right_values = set(right_work["_merge_key"].dropna().unique())
-    rows_matched = int(left_work["_merge_key"].isin(right_values).sum())
+    # pandas' merge treats NaN == NaN as a match by default (unlike SQL),
+    # so a missing key on both sides would otherwise cross-join. Missing
+    # keys can never legitimately match anything, so exclude them from the
+    # merge itself rather than relying on pd.merge to skip them.
+    left_has_key = left_work[left_work[key_col].notna()]
+    left_missing_key = left_work[left_work[key_col].isna()]
 
-    merged = (
-        left_work.merge(right_work, on="_merge_key", how=how, suffixes=("", "_right"))
-        .drop(columns=["_merge_key"])
-    )
+    right_values = set(right_work[key_col].dropna().unique())
+    rows_matched = int(left_has_key[key_col].isin(right_values).sum())
+
+    suffix = _pick_merge_suffix(list(left_work.columns), list(right_work.columns), key_col)
+    merged_matched = left_has_key.merge(right_work, on=key_col, how=how, suffixes=("", suffix))
+    if how == "left" and not left_missing_key.empty:
+        merged = pd.concat([merged_matched, left_missing_key], ignore_index=True)
+    else:
+        merged = merged_matched
+    merged = merged.drop(columns=[key_col])
 
     rows_left = len(df_left)
     stats = {

@@ -53,6 +53,17 @@ DEFAULTS = {
     "_primary_upload_size": 0,  # bytes, for the combined-size check
 }
 
+# Widget keys used only inside step_merge_panel(). Kept as an explicit list
+# (rather than a session-state scan) so _clear_merge_state can delete them —
+# must be kept in sync with the key= args used in step_merge_panel below.
+MERGE_WIDGET_KEYS = [
+    "merge_uploader",
+    "merge_sheet_select",       # f"{key_prefix}_sheet_select" for key_prefix="merge"
+    "merge_left_key_widget",
+    "merge_right_key_widget",
+    "merge_join_type_widget",
+]
+
 
 def init_state() -> None:
     for key, value in DEFAULTS.items():
@@ -326,6 +337,9 @@ def _clear_merge_state() -> None:
     st.session_state.merge_key_suggestions = []
     st.session_state.merge_stats = None
     st.session_state.merge_preview_df = None
+    for k in MERGE_WIDGET_KEYS:
+        if k in st.session_state:
+            del st.session_state[k]
 
 
 def step_merge_panel() -> None:
@@ -411,10 +425,16 @@ def step_merge_panel() -> None:
                 merged, stats = merge.merge_frames(
                     df_left, df_right, left_key, right_key, join_type
                 )
+            except pd.errors.MergeError:
+                st.error(
+                    "We couldn't merge these tables — the key columns you "
+                    "picked don't look compatible. Try a different pair."
+                )
+                return
             except Exception:
                 st.error(
-                    "We couldn't merge these tables — check that the key "
-                    "columns you picked make sense and try again."
+                    "Something went wrong while merging these tables. Try "
+                    "different key columns, or a different join type."
                 )
                 return
             st.session_state.merge_preview_df = merged
@@ -453,20 +473,43 @@ def step_merge_panel() -> None:
             st.session_state.merge_preview_df.head(20), use_container_width=True
         )
 
-        if st.button("Confirm merge and rebuild review →", type="primary",
-                     use_container_width=True):
-            with st.spinner("Rebuilding your review…"):
-                merged_df = st.session_state.merge_preview_df
+        stale = (
+            left_key != stats["left_key"]
+            or right_key != stats["right_key"]
+            or join_type != stats["how"]
+        )
+        if stale:
+            st.info(
+                "You changed the key columns or join type since this preview "
+                "was made — click **Preview merge** again to update it before "
+                "confirming."
+            )
+        else:
+            if stats["rows_result"] == 0:
+                st.warning(
+                    "This merge matched 0 rows — confirming now would give "
+                    "you an empty result. Double-check your key columns first."
+                )
+            if st.button("Confirm merge and rebuild review →", type="primary",
+                         use_container_width=True):
+                try:
+                    with st.spinner("Rebuilding your review…"):
+                        merged_df = st.session_state.merge_preview_df
+                        profile = profiling.profile_dataframe(merged_df)
+                        ai_review = ai.review_schema(API_KEY, profile)
+                        schema_editor = build_schema_editor(profile, ai_review)
+                except Exception:
+                    st.error(
+                        "Something went wrong rebuilding your review from "
+                        "the merged data. Try previewing the merge again."
+                    )
+                    return
                 st.session_state.df_raw = merged_df
-                st.session_state.profile = profiling.profile_dataframe(merged_df)
-                st.session_state.ai_review = ai.review_schema(
-                    API_KEY, st.session_state.profile
-                )
-                st.session_state.schema_editor = build_schema_editor(
-                    st.session_state.profile, st.session_state.ai_review
-                )
+                st.session_state.profile = profile
+                st.session_state.ai_review = ai_review
+                st.session_state.schema_editor = schema_editor
                 _clear_merge_state()
-            st.rerun()
+                st.rerun()
 
 
 # --------------------------------------------------------------------------- #
