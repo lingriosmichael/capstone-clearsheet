@@ -20,10 +20,17 @@ from config import (
     DATE_AMBIGUITY_MIN_EVIDENCE,
     FINAL_TYPES,
     MIN_ROWS_FOR_CLEANING,
+    MIXED_TYPE_MIN_BUCKET_COUNT,
+    MIXED_TYPE_MIN_BUCKET_SHARE,
+    MIXED_TYPE_SAMPLE_SIZE,
     PERCENTAGE_NAME_HINTS,
     RANGE_VIOLATION_MAX_SHARE,
     RANGE_VIOLATION_MIN_MAJORITY_SHARE,
     SAMPLE_ROWS,
+    SEMANTIC_CATEGORY_MAX_UNIQUE_VALUES,
+    SEMANTIC_CATEGORY_MIN_CANONICAL_COUNT,
+    SEMANTIC_CATEGORY_SHORT_CODE_MAX_LEN,
+    SEMANTIC_CATEGORY_TOKEN_OVERLAP,
     SENTINEL_MAX_SHARE,
     SENTINEL_TOKENS,
     TYPO_MAX_UNIQUE_VALUES,
@@ -35,6 +42,7 @@ from config import (
 
 CURRENCY_RE = re.compile(r"^\s*[\$€£]?\s*-?[\d.,]+\s*[\$€£]?\s*$")
 CATEGORY_UNIQUE_LIMIT = 25  # object cols with <= this many uniques are categories
+SEMANTIC_STOPWORDS = frozenset({"and", "of", "the"})
 
 
 # --------------------------------------------------------------------------- #
@@ -186,6 +194,98 @@ def _normalize_key(value: str) -> str:
     normalizing, so it's safe to auto-apply without a frequency-skew gate.
     """
     return re.sub(r"[^a-z0-9]", "", str(value).strip().lower())
+
+
+def _classify_text_value(value: str) -> str:
+    """Bucket one non-missing text value for mixed-type detection."""
+    lowered = value.strip().lower()
+    if lowered in {"true", "false", "yes", "no", "y", "n"}:
+        return "boolean_like"
+
+    if CURRENCY_RE.match(value):
+        numeric = pd.to_numeric(
+            value.strip().replace("$", "").replace("€", "").replace("£", "").replace(",", ""),
+            errors="coerce",
+        )
+        if pd.notna(numeric):
+            return "number_like"
+
+    numeric = pd.to_numeric(value.replace(",", ""), errors="coerce")
+    if pd.notna(numeric):
+        return "number_like"
+
+    try:
+        parsed = pd.to_datetime(pd.Series([value]), errors="coerce", format="mixed")
+        if parsed.notna().iloc[0]:
+            return "date_like"
+    except (ValueError, TypeError):
+        pass
+
+    return "text_like"
+
+
+def _semantic_tokens(value: str) -> tuple[str, ...]:
+    """Lowercase alphanumeric tokens with low-information glue words removed."""
+    return tuple(
+        token for token in re.findall(r"[a-z0-9]+", str(value).lower())
+        if token and token not in SEMANTIC_STOPWORDS
+    )
+
+
+def _semantic_signals(a: str, b: str) -> dict | None:
+    """Return deterministic reasons two category labels may mean the same thing."""
+    compact_a, compact_b = _normalize_key(a), _normalize_key(b)
+    if not compact_a or not compact_b or compact_a == compact_b:
+        return None
+
+    tokens_a = _semantic_tokens(a)
+    tokens_b = _semantic_tokens(b)
+    signals: dict[str, object] = {}
+
+    set_a, set_b = set(tokens_a), set(tokens_b)
+    if set_a and set_b:
+        overlap = len(set_a & set_b) / min(len(set_a), len(set_b))
+        if overlap >= SEMANTIC_CATEGORY_TOKEN_OVERLAP:
+            signals["token_overlap"] = round(overlap, 2)
+
+    short_compact, long_tokens = ("", ())
+    if (
+        compact_a.isalpha()
+        and 2 <= len(compact_a) <= SEMANTIC_CATEGORY_SHORT_CODE_MAX_LEN
+        and len(tokens_b) >= 2
+    ):
+        short_compact, long_tokens = compact_a, tokens_b
+    elif (
+        compact_b.isalpha()
+        and 2 <= len(compact_b) <= SEMANTIC_CATEGORY_SHORT_CODE_MAX_LEN
+        and len(tokens_a) >= 2
+    ):
+        short_compact, long_tokens = compact_b, tokens_a
+
+    if short_compact and long_tokens:
+        acronym = "".join(token[0] for token in long_tokens)
+        if acronym and (
+            short_compact == acronym
+            or short_compact.startswith(acronym)
+            or acronym.startswith(short_compact)
+        ):
+            signals["abbreviation_match"] = {
+                "short_code": short_compact,
+                "acronym": acronym,
+            }
+
+    return signals or None
+
+
+def _semantic_canonical_value(values: list[str], counts: pd.Series) -> str:
+    """Prefer descriptive labels over abbreviations, then frequency."""
+    def score(value: str) -> tuple[int, int, int, str]:
+        tokens = _semantic_tokens(value)
+        compact = _normalize_key(value)
+        descriptiveness = 2 if len(tokens) >= 2 else 1 if len(compact) >= 5 else 0
+        return (descriptiveness, int(counts[value]), len(compact), value.lower())
+
+    return max(values, key=score)
 
 
 def detect_sentinel_missing(df: pd.DataFrame) -> list[dict]:
@@ -424,6 +524,183 @@ def detect_duplicate_rows(df: pd.DataFrame) -> list[dict]:
             "reason": "Exact duplicate rows add no information and can double-count in totals.",
         }
     ]
+
+
+def detect_mixed_types(df: pd.DataFrame) -> list[dict]:
+    """Flag text columns that contain a real mix of value types.
+
+    This is intentionally review-only in v1: the detector can prove that a
+    column mixes numeric/date/boolean/text-like values, but not which bucket
+    is the authoritative one without domain context.
+    """
+    if len(df) < MIN_ROWS_FOR_CLEANING:
+        return []
+
+    candidates = []
+    for col in df.select_dtypes(include=["object", "category"]).columns:
+        s = df[col].dropna()
+        if s.empty:
+            continue
+
+        sample = s.astype(str).head(MIXED_TYPE_SAMPLE_SIZE)
+        normalized = sample.str.strip()
+        non_blank = normalized[normalized != ""]
+        if non_blank.empty:
+            continue
+
+        sentinel_mask = non_blank.str.lower().isin(SENTINEL_TOKENS)
+        values = non_blank[~sentinel_mask]
+        if len(values) < MIN_ROWS_FOR_CLEANING:
+            continue
+
+        buckets = values.apply(_classify_text_value)
+        counts = buckets.value_counts()
+        meaningful = {
+            bucket: int(count)
+            for bucket, count in counts.items()
+            if count >= MIXED_TYPE_MIN_BUCKET_COUNT
+            and count / len(values) >= MIXED_TYPE_MIN_BUCKET_SHARE
+        }
+        if len(meaningful) < 2:
+            continue
+
+        samples_by_bucket = {
+            bucket: values[buckets == bucket].head(3).tolist()
+            for bucket in meaningful
+        }
+        shown = ", ".join(
+            f"{bucket.replace('_', ' ')} ({count}, {round(100 * count / len(values), 1)}%)"
+            for bucket, count in meaningful.items()
+        )
+        candidates.append(
+            {
+                "id": f"mixed_type::{col}",
+                "kind": "mixed_type",
+                "column": str(col),
+                "description": (
+                    f"Column '{col}' mixes multiple value types: {shown}."
+                ),
+                "issue_note": f"mixes multiple value types ({shown})",
+                "affected_count": int(sum(meaningful.values())),
+                "affected_pct": round(100 * sum(meaningful.values()) / len(values), 1),
+                "detail": {
+                    "bucket_counts": meaningful,
+                    "sample_values": samples_by_bucket,
+                    "sample_size": int(len(values)),
+                },
+                "allowed_actions": [LEAVE_AS_IS],
+                "default_action": LEAVE_AS_IS,
+                "action": LEAVE_AS_IS,
+                "reason": (
+                    "The type mix is real, but deciding which values are wrong "
+                    "needs domain context — flagged for review."
+                ),
+            }
+        )
+    return candidates
+
+
+def detect_semantic_category_merges(df: pd.DataFrame) -> list[dict]:
+    """Flag category aliases that may be semantically equivalent.
+
+    Deterministic pre-clustering keeps this narrow: exact punctuation/casing
+    variants are handled elsewhere, while this detector looks for token overlap
+    and abbreviation-like relationships such as "US" / "United States".
+    Every suggested merge is still review-only until the AI and user approve it.
+    """
+    if len(df) < MIN_ROWS_FOR_CLEANING:
+        return []
+
+    candidates = []
+    for col in df.select_dtypes(include=["object", "category"]).columns:
+        s = df[col].dropna().astype(str).str.strip()
+        s = s[(s != "") & (~s.str.lower().isin(SENTINEL_TOKENS))]
+        if s.empty:
+            continue
+
+        counts = s.value_counts()
+        if len(counts) <= 1 or len(counts) > SEMANTIC_CATEGORY_MAX_UNIQUE_VALUES:
+            continue
+
+        values = list(counts.index)
+        parent = {value: value for value in values}
+        pair_signals: dict[frozenset[str], dict] = {}
+
+        def find(value: str) -> str:
+            while parent[value] != value:
+                parent[value] = parent[parent[value]]
+                value = parent[value]
+            return value
+
+        def union(left: str, right: str) -> None:
+            root_left, root_right = find(left), find(right)
+            if root_left != root_right:
+                parent[root_right] = root_left
+
+        for i, left in enumerate(values):
+            for right in values[i + 1:]:
+                signals = _semantic_signals(left, right)
+                if not signals:
+                    continue
+                union(left, right)
+                pair_signals[frozenset((left, right))] = signals
+
+        components: dict[str, list[str]] = {}
+        for value in values:
+            components.setdefault(find(value), []).append(value)
+
+        for component_values in components.values():
+            if len(component_values) <= 1:
+                continue
+
+            canonical = _semantic_canonical_value(component_values, counts)
+            if int(counts[canonical]) < SEMANTIC_CATEGORY_MIN_CANONICAL_COUNT:
+                continue
+
+            cluster_members = [
+                {"value": value, "count": int(counts[value])}
+                for value in sorted(component_values, key=lambda value: (-int(counts[value]), value.lower()))
+            ]
+            for variant in component_values:
+                if variant == canonical:
+                    continue
+                signals = (
+                    _semantic_signals(variant, canonical)
+                    or {"clustered_via_related_values": True}
+                )
+                candidates.append(
+                    {
+                        "id": f"semantic_category_merge::{col}::{_normalize_key(variant)}::{_normalize_key(canonical)}",
+                        "kind": "semantic_category_merge",
+                        "column": str(col),
+                        "description": (
+                            f"'{variant}' ({counts[variant]} row(s)) in '{col}' may "
+                            f"refer to the same category as '{canonical}' "
+                            f"({counts[canonical]} rows)."
+                        ),
+                        "issue_note": (
+                            f"'{variant}' may be a semantic alias of '{canonical}'"
+                        ),
+                        "affected_count": int(counts[variant]),
+                        "affected_pct": round(100 * counts[variant] / len(s), 1),
+                        "detail": {
+                            "variant_value": variant,
+                            "variant_count": int(counts[variant]),
+                            "canonical_value": canonical,
+                            "canonical_count": int(counts[canonical]),
+                            "signals": signals,
+                            "cluster_members": cluster_members,
+                        },
+                        "allowed_actions": ["map_to_canonical", LEAVE_AS_IS],
+                        "default_action": LEAVE_AS_IS,
+                        "action": LEAVE_AS_IS,
+                        "reason": (
+                            "This looks like a possible semantic alias, but it "
+                            "should only be merged if the business meaning truly matches."
+                        ),
+                    }
+                )
+    return candidates
 
 
 def detect_missing_numeric(df: pd.DataFrame) -> list[dict]:
@@ -719,6 +996,8 @@ def detect_cleaning_candidates(df: pd.DataFrame) -> list[dict]:
         + detect_sentinel_missing(df)
         + detect_formatting_variants(df)
         + detect_typo_candidates(df)
+        + detect_semantic_category_merges(df)
+        + detect_mixed_types(df)
         + detect_mixed_date_format(df)
         + detect_missing_numeric(df)
         + detect_outliers(df)
@@ -871,6 +1150,13 @@ def apply_cleaning_fixes(df: pd.DataFrame, candidates: list[dict]) -> pd.DataFra
     for c in by_kind.get("formatting_variant", []):
         col = c["column"]
         if c["action"] != "normalize_to_canonical" or col not in out.columns:
+            continue
+        variant = c["detail"]["variant_value"]
+        out.loc[out[col] == variant, col] = c["detail"]["canonical_value"]
+
+    for c in by_kind.get("semantic_category_merge", []):
+        col = c["column"]
+        if c["action"] != "map_to_canonical" or col not in out.columns:
             continue
         variant = c["detail"]["variant_value"]
         out.loc[out[col] == variant, col] = c["detail"]["canonical_value"]

@@ -41,6 +41,14 @@ TYPO_MAX_VARIANT_FREQUENCY_RATIO = 0.10  # variant must be <=10% as frequent as 
 TYPO_MIN_CANONICAL_COUNT = 5             # canonical value needs enough occurrences
 TYPO_MAX_UNIQUE_VALUES = 50              # only scan columns this small
 
+MIXED_TYPE_SAMPLE_SIZE = 500
+MIXED_TYPE_MIN_BUCKET_COUNT = 2
+MIXED_TYPE_MIN_BUCKET_SHARE = 0.1
+SEMANTIC_CATEGORY_MAX_UNIQUE_VALUES = 80
+SEMANTIC_CATEGORY_MIN_CANONICAL_COUNT = 2
+SEMANTIC_CATEGORY_TOKEN_OVERLAP = 0.5
+SEMANTIC_CATEGORY_SHORT_CODE_MAX_LEN = 4
+
 DATE_AMBIGUITY_MIN_EVIDENCE = 2  # rows needed on each side to call a date column's format "mixed"
 
 RANGE_VIOLATION_MAX_SHARE = 0.1           # violators must be a small minority

@@ -233,9 +233,16 @@ ACTION_LABELS = {
 
 # Kinds shown together with a plain apply/reject checkbox-style row (safe,
 # binary fixes). Everything else gets its own heading below.
-QUICK_FIX_KINDS = ("duplicate_rows", "sentinel_missing", "typo", "formatting_variant")
+QUICK_FIX_KINDS = (
+    "duplicate_rows",
+    "sentinel_missing",
+    "typo",
+    "formatting_variant",
+)
 
 KIND_HEADINGS = {
+    "semantic_category_merge": "Semantic category merges",
+    "mixed_type": "Mixed data types",
     "missing_numeric": "Missing numeric values",
     "outlier": "Statistical outliers",
     "mixed_date_format": "Ambiguous date formats",
@@ -307,6 +314,127 @@ def render_cleaning_row(c: dict) -> None:
             with cols[2]:
                 st.caption("✅ Applied")
         elif status == "rejected":
+            with cols[2]:
+                st.caption("↩ Left as-is")
+
+
+def _semantic_group_widget_key(candidates: list[dict]) -> str:
+    first = candidates[0]
+    canonical = first["detail"]["canonical_value"]
+    members = [
+        item["value"] for item in first["detail"].get("cluster_members", [])
+    ]
+    payload = "|".join([str(first["column"]), canonical, *members])
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def render_semantic_merge_group(candidates: list[dict]) -> None:
+    """Render one semantic-alias cluster as a single review card."""
+    first = candidates[0]
+    canonical = first["detail"]["canonical_value"]
+    group_key = _semantic_group_widget_key(candidates)
+    recommended = [
+        c for c in candidates if c["recommended_action"] == "map_to_canonical"
+    ]
+    statuses = {c.get("status", "pending") for c in candidates}
+    if "confirm_reject" in statuses:
+        group_status = "confirm_reject"
+    elif statuses == {"applied"}:
+        group_status = "applied"
+    elif statuses == {"rejected"}:
+        group_status = "rejected"
+    else:
+        group_status = "pending"
+
+    def apply_group_recommendation() -> None:
+        for cand in candidates:
+            cand["action"] = cand["recommended_action"]
+            cand["status"] = "applied"
+
+    def reject_group_recommendation() -> None:
+        for cand in candidates:
+            cand["action"] = "leave_as_is"
+            cand["status"] = "rejected"
+
+    with st.container(border=True):
+        cols = st.columns([2, 5, 1, 1])
+        with cols[0]:
+            st.markdown(f"**{first['column']}**")
+        with cols[1]:
+            aliases = ", ".join(
+                f"{cand['detail']['variant_value']} ({cand['detail']['variant_count']})"
+                for cand in candidates
+            )
+            st.write(
+                f"Possible semantic aliases can be merged into **{canonical}**."
+            )
+            st.caption(f"Aliases in this cluster: {aliases}")
+            if recommended:
+                suggested = ", ".join(
+                    cand["detail"]["variant_value"] for cand in recommended
+                )
+                st.caption(
+                    f"🤖 Suggests merging into '{canonical}': {suggested}."
+                )
+                for cand in recommended:
+                    st.caption(
+                        f"• {cand['detail']['variant_value']}: {cand['reason']}"
+                    )
+            else:
+                st.caption(
+                    "🤖 No merge recommended automatically. Review the aliases manually."
+                )
+
+        if not recommended:
+            with cols[2]:
+                st.caption("No fix needed")
+            return
+
+        if group_status == "pending":
+            with cols[2]:
+                if st.button(
+                    "Apply all",
+                    key=f"apply_semantic_{group_key}",
+                    use_container_width=True,
+                ):
+                    apply_group_recommendation()
+                    st.rerun()
+            with cols[3]:
+                if st.button(
+                    "Reject all",
+                    key=f"reject_semantic_{group_key}",
+                    use_container_width=True,
+                ):
+                    for cand in candidates:
+                        cand["status"] = "confirm_reject"
+                    st.rerun()
+        elif group_status == "confirm_reject":
+            with cols[1]:
+                st.warning(
+                    f"Leave all aliases in this cluster as-is instead of merging into '{canonical}'?"
+                )
+            with cols[2]:
+                if st.button(
+                    "Yes, reject",
+                    key=f"confirm_reject_semantic_{group_key}",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    reject_group_recommendation()
+                    st.rerun()
+            with cols[3]:
+                if st.button(
+                    "Cancel",
+                    key=f"cancel_reject_semantic_{group_key}",
+                    use_container_width=True,
+                ):
+                    for cand in candidates:
+                        cand["status"] = "pending"
+                    st.rerun()
+        elif group_status == "applied":
+            with cols[2]:
+                st.caption("✅ Applied")
+        elif group_status == "rejected":
             with cols[2]:
                 st.caption("↩ Left as-is")
 
@@ -580,8 +708,15 @@ def step_review() -> None:
                 if not kind_candidates:
                     continue
                 st.markdown(f"**{heading}**")
-                for c in kind_candidates:
-                    render_cleaning_row(c)
+                if kind == "semantic_category_merge":
+                    groups: dict[str, list[dict]] = {}
+                    for c in kind_candidates:
+                        groups.setdefault(_semantic_group_widget_key([c]), []).append(c)
+                    for grouped_candidates in groups.values():
+                        render_semantic_merge_group(grouped_candidates)
+                else:
+                    for c in kind_candidates:
+                        render_cleaning_row(c)
 
     edited = st.data_editor(
         st.session_state.schema_editor,
