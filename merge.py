@@ -74,13 +74,27 @@ def suggest_join_keys(df_left: pd.DataFrame, df_right: pd.DataFrame,
 
 
 def _normalize_join_key(series: pd.Series) -> pd.Series:
+    """Normalize a text-vs-numeric join key without changing real text IDs.
+
+    Only values that truly parse as numbers are canonicalized, so textual
+    identifiers like "v2.0" remain distinct from "v2" while "1001.0" still
+    matches 1001 on the numeric side.
+    """
+    missing = series.isna()
+    numeric = pd.to_numeric(series, errors="coerce")
+    out = series.astype(str).str.strip()
+    numeric_like = numeric.notna()
+    out.loc[numeric_like] = numeric.loc[numeric_like].map(lambda v: format(v, "g"))
+    return out.mask(missing)
+
+
+def _normalize_text_key(series: pd.Series) -> pd.Series:
     """Stringify a join key for comparison while preserving missing values
     as real NaN (not the strings "None"/"nan"), so pd.merge's native
     null-never-matches-null behavior prevents blank keys from cross-matching.
-    Non-missing values are normalized so "1001", "1001.0", 1001 compare equal.
     """
     missing = series.isna()
-    out = series.astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+    out = series.astype(str).str.strip()
     return out.mask(missing)
 
 
@@ -91,7 +105,9 @@ def coerce_join_columns(left: pd.Series, right: pd.Series
     if pd.api.types.is_numeric_dtype(left) and pd.api.types.is_numeric_dtype(right):
         return left, right, False
     both_object = left.dtype == object and right.dtype == object
-    return _normalize_join_key(left), _normalize_join_key(right), not both_object
+    if both_object:
+        return _normalize_text_key(left), _normalize_text_key(right), False
+    return _normalize_join_key(left), _normalize_join_key(right), True
 
 
 def _pick_merge_suffix(left_columns: list[str], right_columns: list[str],

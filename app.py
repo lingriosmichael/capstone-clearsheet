@@ -6,6 +6,7 @@ profiling.py / charts.py, all AI calls in ai.py, all constants in config.py.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 
@@ -69,12 +70,12 @@ MERGE_WIDGET_KEYS = [
 
 def init_state() -> None:
     for key, value in DEFAULTS.items():
-        st.session_state.setdefault(key, value)
+        st.session_state.setdefault(key, copy.deepcopy(value))
 
 
 def reset_app() -> None:
     for key, value in DEFAULTS.items():
-        st.session_state[key] = value
+        st.session_state[key] = copy.deepcopy(value)
     # Drop chart-toggle widget state so a new dataset starts fresh.
     for key in [k for k in st.session_state if k.startswith("toggle_")]:
         del st.session_state[key]
@@ -172,6 +173,48 @@ def build_schema_editor(profile: dict, ai_review: dict | None) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows)
+
+
+def prepare_cleaning_candidates(
+    df: pd.DataFrame, profile: dict
+) -> list[dict]:
+    """Build review candidates from deterministic checks plus optional AI."""
+    candidates = profile["cleaning_candidates"]
+
+    # Cross-column checks: the LLM only proposes WHAT relationship
+    # to check (from a fixed rule vocabulary, real column names
+    # only); pandas evaluates it against the real data — the LLM
+    # never asserts a violation itself. Skipped entirely if AI is
+    # unavailable, since there's no generic way to guess which
+    # columns relate to each other without that semantic step.
+    rules = ai.propose_consistency_rules(API_KEY, profile)
+    if rules:
+        consistency_candidates = profiling.evaluate_consistency_rules(df, rules)
+        if consistency_candidates:
+            profile["issues"].extend(
+                c["description"] for c in consistency_candidates
+            )
+            candidates = candidates + consistency_candidates
+
+    # Only ask the LLM to decide on candidates with a real choice
+    # — a single-option (always-leave-as-is) candidate has
+    # nothing to pick between.
+    decidable = [c for c in candidates if len(c["allowed_actions"]) > 1]
+    ai_fixes = ai.review_cleaning_fixes(API_KEY, decidable)
+    for c in candidates:
+        override = (ai_fixes or {}).get(c["id"])
+        if override:
+            c["action"] = override["action"]
+            c["reason"] = override["reason"] or c["reason"]
+        # Freeze the recommendation before any user decision, so
+        # the Apply button always knows what "Apply" means.
+        c["recommended_action"] = c["action"]
+        c["status"] = "pending"
+        # No silent default: nothing is actually applied unless
+        # the user explicitly accepts it in Step 2.
+        if c["recommended_action"] != "leave_as_is":
+            c["action"] = "leave_as_is"
+    return candidates
 
 
 ACTION_LABELS = {
@@ -311,54 +354,17 @@ def step_upload() -> None:
                     profile = profiling.profile_dataframe(df)
                     ai_review = ai.review_schema(API_KEY, profile)
                     schema_editor = build_schema_editor(profile, ai_review)
+                    candidates = prepare_cleaning_candidates(df, profile)
             except Exception:
                 st.error(
                     "Something went wrong analyzing your data. Try again, "
                     "or start over with a different file."
                 )
-
-                candidates = st.session_state.profile["cleaning_candidates"]
-
-                # Cross-column checks: the LLM only proposes WHAT relationship
-                # to check (from a fixed rule vocabulary, real column names
-                # only); pandas evaluates it against the real data — the LLM
-                # never asserts a violation itself. Skipped entirely if AI is
-                # unavailable, since there's no generic way to guess which
-                # columns relate to each other without that semantic step.
-                rules = ai.propose_consistency_rules(API_KEY, st.session_state.profile)
-                if rules:
-                    consistency_candidates = profiling.evaluate_consistency_rules(
-                        df, rules
-                    )
-                    if consistency_candidates:
-                        st.session_state.profile["issues"].extend(
-                            c["description"] for c in consistency_candidates
-                        )
-                        candidates = candidates + consistency_candidates
-
-                # Only ask the LLM to decide on candidates with a real choice
-                # — a single-option (always-leave-as-is) candidate has
-                # nothing to pick between.
-                decidable = [c for c in candidates if len(c["allowed_actions"]) > 1]
-                ai_fixes = ai.review_cleaning_fixes(API_KEY, decidable)
-                for c in candidates:
-                    override = (ai_fixes or {}).get(c["id"])
-                    if override:
-                        c["action"] = override["action"]
-                        c["reason"] = override["reason"] or c["reason"]
-                    # Freeze the recommendation before any user decision, so
-                    # the Apply button always knows what "Apply" means.
-                    c["recommended_action"] = c["action"]
-                    c["status"] = "pending"
-                    # No silent default: nothing is actually applied unless
-                    # the user explicitly accepts it in Step 2.
-                    if c["recommended_action"] != "leave_as_is":
-                        c["action"] = "leave_as_is"
-                st.session_state.cleaning_candidates = candidates
                 return
             st.session_state.profile = profile
             st.session_state.ai_review = ai_review
             st.session_state.schema_editor = schema_editor
+            st.session_state.cleaning_candidates = candidates
             st.session_state.step = 2
             st.rerun()
 
@@ -613,6 +619,14 @@ def step_review() -> None:
                 }
                 for _, row in edited.iterrows()
             ]
+            duplicate_labels = profiling.duplicate_schema_labels(schema)
+            if duplicate_labels:
+                shown = ", ".join(f"'{label}'" for label in duplicate_labels)
+                st.error(
+                    "Display labels must be unique before building the "
+                    f"dashboard. Rename: {shown}."
+                )
+                return
             with st.spinner("Building your dashboard…"):
                 # Each candidate's 'action' already reflects the user's
                 # Apply/Reject decisions (or the AI/deterministic default,

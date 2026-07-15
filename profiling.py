@@ -6,6 +6,7 @@ ever sees originates here (or in charts.py); the LLM only rephrases.
 
 from __future__ import annotations
 
+from collections import Counter
 import difflib
 import re
 
@@ -955,7 +956,7 @@ def apply_schema(df: pd.DataFrame, schema: list[dict]) -> pd.DataFrame:
         elif ftype == "category":
             out[col] = s.astype(str).where(s.notna())
 
-        label = (spec.get("label") or "").strip()
+        label = schema_label(spec)
         if label and label != col:
             rename[col] = label
     if rename:
@@ -963,11 +964,29 @@ def apply_schema(df: pd.DataFrame, schema: list[dict]) -> pd.DataFrame:
     return out
 
 
+def schema_label(spec: dict) -> str:
+    """User-visible label for a schema row, falling back to the real name."""
+    label = str(spec.get("label") or "").strip()
+    return label or str(spec["name"])
+
+
+def duplicate_schema_labels(schema: list[dict]) -> list[str]:
+    """Return duplicate effective labels, preserving first-seen order."""
+    labels = [schema_label(spec) for spec in schema]
+    counts = Counter(labels)
+    seen = set()
+    duplicates = []
+    for label in labels:
+        if counts[label] > 1 and label not in seen:
+            duplicates.append(label)
+            seen.add(label)
+    return duplicates
+
+
 def schema_types(schema: list[dict]) -> dict[str, str]:
     """Map final column label -> final type, for downstream chart logic."""
     return {
-        (spec.get("label") or spec["name"]).strip() or spec["name"]:
-            spec.get("final_type", "text")
+        schema_label(spec): spec.get("final_type", "text")
         for spec in schema
     }
 
@@ -998,6 +1017,8 @@ def compute_summary_stats(df: pd.DataFrame, types: dict[str, str]) -> dict:
     stats["categories"] = {}
     for col in cat_cols[:3]:
         vc = df[col].value_counts(normalize=True).head(3)
+        if vc.empty:
+            continue
         stats["categories"][col] = {
             str(k): f"{round(100 * v, 1)}%" for k, v in vc.items()
         }

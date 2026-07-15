@@ -340,6 +340,8 @@ def fallback_summary(stats: dict) -> str:
             f"(range {s['min']:,} to {s['max']:,})."
         )
     for col, top in stats.get("categories", {}).items():
+        if not top:
+            continue
         leader, share = next(iter(top.items()))
         parts.append(f"The most common '{col}' is {leader} ({share} of rows).")
     trend = stats.get("trend")
