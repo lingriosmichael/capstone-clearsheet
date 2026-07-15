@@ -42,8 +42,8 @@ DEFAULTS = {
     "custom_chart_count": 0,
     "custom_kpis": [],       # user-added scorecard specs
     "custom_kpi_count": 0,
-    # --- Merge Tables (optional detour off Review) ---
-    "show_merge": False,        # whether Review is currently showing the merge panel
+    # --- Merge Tables (optional detour off Upload) ---
+    "show_merge": False,        # whether Upload is currently showing the merge panel
     "df_right": None,           # second uploaded DataFrame, pre-merge
     "merge_file_hash": None,
     "merge_key_suggestions": [],
@@ -173,6 +173,10 @@ def build_schema_editor(profile: dict, ai_review: dict | None) -> pd.DataFrame:
 
 
 def step_upload() -> None:
+    if st.session_state.show_merge:
+        step_merge_panel()
+        return
+
     st.markdown(theme.stepper(1), unsafe_allow_html=True)
     st.markdown(
         theme.page_header(
@@ -184,151 +188,48 @@ def step_upload() -> None:
     )
     _, center, _ = st.columns([1, 2, 1])
     with center:
-        uploaded = st.file_uploader(
-            "Choose a file", type=["csv", "xlsx"], label_visibility="collapsed"
-        )
-        if uploaded is None:
-            return
-        df = read_upload(uploaded)
-        if df is None:
-            return
+        if st.session_state.df_raw is None:
+            uploaded = st.file_uploader(
+                "Choose a file", type=["csv", "xlsx"], label_visibility="collapsed"
+            )
+            if uploaded is None:
+                return
+            df = read_upload(uploaded)
+            if df is None:
+                return
+            st.session_state.df_raw = df
+            st.session_state._primary_upload_size = uploaded.size
 
+        df = st.session_state.df_raw
         st.success(f"Loaded **{len(df):,} rows × {len(df.columns)} columns**.")
         st.dataframe(df.head(config.MAX_SHEET_PREVIEW), use_container_width=True)
 
+        if st.button("🔗 Add another table", use_container_width=True):
+            st.session_state.show_merge = True
+            st.rerun()
+
         if st.button("Continue to review →", type="primary",
                      use_container_width=True):
-            with st.spinner("Analyzing your data…"):
-                st.session_state._primary_upload_size = uploaded.size
-                st.session_state.df_raw = df
-                st.session_state.profile = profiling.profile_dataframe(df)
-                st.session_state.ai_review = ai.review_schema(
-                    API_KEY, st.session_state.profile
+            try:
+                with st.spinner("Analyzing your data…"):
+                    profile = profiling.profile_dataframe(df)
+                    ai_review = ai.review_schema(API_KEY, profile)
+                    schema_editor = build_schema_editor(profile, ai_review)
+            except Exception:
+                st.error(
+                    "Something went wrong analyzing your data. Try again, "
+                    "or start over with a different file."
                 )
-                st.session_state.schema_editor = build_schema_editor(
-                    st.session_state.profile, st.session_state.ai_review
-                )
+                return
+            st.session_state.profile = profile
+            st.session_state.ai_review = ai_review
+            st.session_state.schema_editor = schema_editor
             st.session_state.step = 2
             st.rerun()
 
 
 # --------------------------------------------------------------------------- #
-# STEP 2 — Review & approve
-# --------------------------------------------------------------------------- #
-def step_review() -> None:
-    if st.session_state.show_merge:
-        step_merge_panel()
-        return
-
-    st.markdown(theme.stepper(2), unsafe_allow_html=True)
-    st.markdown(
-        theme.page_header(
-            "Step 2 of 3", "Review your columns",
-            "We've checked each column. Adjust anything that looks wrong, "
-            "then approve to build your dashboard.",
-        ),
-        unsafe_allow_html=True,
-    )
-
-    review = st.session_state.ai_review
-    if review and review.get("overview"):
-        st.info(f"🤖 {review['overview']}")
-
-    issues = st.session_state.profile["issues"]
-    if issues:
-        with st.expander(f"⚠️ {len(issues)} thing(s) worth knowing", expanded=True):
-            for issue in issues:
-                st.write(f"- {issue}")
-
-    edited = st.data_editor(
-        st.session_state.schema_editor,
-        hide_index=True,
-        use_container_width=True,
-        disabled=["Column", "Detected type", "Missing %", "Notes"],
-        column_config={
-            "Final type": st.column_config.SelectboxColumn(
-                "Final type",
-                options=config.FINAL_TYPES,
-                required=True,
-                help="How this column should be treated in the dashboard.",
-            ),
-            "Display label": st.column_config.TextColumn(
-                "Display label", help="Friendly name shown on charts."
-            ),
-            "Missing %": st.column_config.NumberColumn(format="%.1f%%"),
-        },
-        key="schema_editor_widget",
-    )
-
-    if st.button("🔗 Merge another table into this data"):
-        st.session_state.show_merge = True
-        st.rerun()
-
-    col_back, col_go = st.columns([1, 3])
-    with col_back:
-        if st.button("← Back"):
-            st.session_state.step = 1
-            st.rerun()
-    with col_go:
-        if st.button("Approve & build my dashboard →", type="primary",
-                     use_container_width=True):
-            schema = [
-                {
-                    "name": row["Column"],
-                    "final_type": row["Final type"],
-                    "label": row["Display label"],
-                }
-                for _, row in edited.iterrows()
-            ]
-            with st.spinner("Building your dashboard…"):
-                df_final = profiling.apply_schema(
-                    st.session_state.df_raw, schema
-                )
-                types = profiling.schema_types(schema)
-
-                # Heuristic candidates, validated against the real frame.
-                specs = [
-                    s for s in charts.candidate_charts(df_final, types)
-                    if charts.validate_spec(s, df_final)
-                ]
-
-                # AI ranking layer (optional): re-order/re-title picks.
-                picks = ai.rank_charts(API_KEY, specs, types)
-                if picks:
-                    by_id = {s["id"]: s for s in specs}
-                    ordered, seen = [], set()
-                    for p in picks:
-                        spec = dict(by_id[p["id"]])
-                        if p["title"]:
-                            spec["title"] = p["title"]
-                        ordered.append(spec)
-                        seen.add(p["id"])
-                    ordered += [s for s in specs if s["id"] not in seen]
-                    specs = ordered
-                visible = [s["id"] for s in specs[: config.DEFAULT_CHART_COUNT]]
-
-                # Summary: AI narration of pandas-computed stats, or template.
-                stats = profiling.compute_summary_stats(df_final, types)
-                st.session_state.stats = stats
-                summary = ai.business_summary(API_KEY, stats)
-                st.session_state.summary_is_ai = summary is not None
-                st.session_state.summary_text = summary or ai.fallback_summary(
-                    stats
-                )
-
-                st.session_state.df_final = df_final
-                st.session_state.chart_specs = specs
-                st.session_state.visible_charts = visible
-                st.session_state.custom_kpis = []
-                # New dashboard → drop any toggle state from a previous one.
-                for k in [k for k in st.session_state if k.startswith("toggle_")]:
-                    del st.session_state[k]
-            st.session_state.step = 3
-            st.rerun()
-
-
-# --------------------------------------------------------------------------- #
-# STEP 2 (detour) — Merge in a second table
+# STEP 1 (detour) — Merge in a second table
 # --------------------------------------------------------------------------- #
 def _clear_merge_state() -> None:
     st.session_state.show_merge = False
@@ -343,7 +244,7 @@ def _clear_merge_state() -> None:
 
 
 def step_merge_panel() -> None:
-    st.markdown(theme.stepper(2), unsafe_allow_html=True)
+    st.markdown(theme.stepper(1), unsafe_allow_html=True)
     st.markdown(
         theme.page_header(
             "Optional", "Merge in another table",
@@ -353,7 +254,7 @@ def step_merge_panel() -> None:
         unsafe_allow_html=True,
     )
 
-    if st.button("← Cancel and return to review"):
+    if st.button("← Cancel and return to upload"):
         _clear_merge_state()
         st.rerun()
 
@@ -490,26 +391,118 @@ def step_merge_panel() -> None:
                     "This merge matched 0 rows — confirming now would give "
                     "you an empty result. Double-check your key columns first."
                 )
-            if st.button("Confirm merge and rebuild review →", type="primary",
+            if st.button("Confirm merge and continue →", type="primary",
                          use_container_width=True):
-                try:
-                    with st.spinner("Rebuilding your review…"):
-                        merged_df = st.session_state.merge_preview_df
-                        profile = profiling.profile_dataframe(merged_df)
-                        ai_review = ai.review_schema(API_KEY, profile)
-                        schema_editor = build_schema_editor(profile, ai_review)
-                except Exception:
-                    st.error(
-                        "Something went wrong rebuilding your review from "
-                        "the merged data. Try previewing the merge again."
-                    )
-                    return
-                st.session_state.df_raw = merged_df
-                st.session_state.profile = profile
-                st.session_state.ai_review = ai_review
-                st.session_state.schema_editor = schema_editor
+                st.session_state.df_raw = st.session_state.merge_preview_df
                 _clear_merge_state()
                 st.rerun()
+
+
+# --------------------------------------------------------------------------- #
+# STEP 2 — Review & approve
+# --------------------------------------------------------------------------- #
+def step_review() -> None:
+    st.markdown(theme.stepper(2), unsafe_allow_html=True)
+    st.markdown(
+        theme.page_header(
+            "Step 2 of 3", "Review your columns",
+            "We've checked each column. Adjust anything that looks wrong, "
+            "then approve to build your dashboard.",
+        ),
+        unsafe_allow_html=True,
+    )
+
+    review = st.session_state.ai_review
+    if review and review.get("overview"):
+        st.info(f"🤖 {review['overview']}")
+
+    issues = st.session_state.profile["issues"]
+    if issues:
+        with st.expander(f"⚠️ {len(issues)} thing(s) worth knowing", expanded=True):
+            for issue in issues:
+                st.write(f"- {issue}")
+
+    edited = st.data_editor(
+        st.session_state.schema_editor,
+        hide_index=True,
+        use_container_width=True,
+        disabled=["Column", "Detected type", "Missing %", "Notes"],
+        column_config={
+            "Final type": st.column_config.SelectboxColumn(
+                "Final type",
+                options=config.FINAL_TYPES,
+                required=True,
+                help="How this column should be treated in the dashboard.",
+            ),
+            "Display label": st.column_config.TextColumn(
+                "Display label", help="Friendly name shown on charts."
+            ),
+            "Missing %": st.column_config.NumberColumn(format="%.1f%%"),
+        },
+        key="schema_editor_widget",
+    )
+
+    col_back, col_go = st.columns([1, 3])
+    with col_back:
+        if st.button("← Back"):
+            st.session_state.step = 1
+            st.rerun()
+    with col_go:
+        if st.button("Approve & build my dashboard →", type="primary",
+                     use_container_width=True):
+            schema = [
+                {
+                    "name": row["Column"],
+                    "final_type": row["Final type"],
+                    "label": row["Display label"],
+                }
+                for _, row in edited.iterrows()
+            ]
+            with st.spinner("Building your dashboard…"):
+                df_final = profiling.apply_schema(
+                    st.session_state.df_raw, schema
+                )
+                types = profiling.schema_types(schema)
+
+                # Heuristic candidates, validated against the real frame.
+                specs = [
+                    s for s in charts.candidate_charts(df_final, types)
+                    if charts.validate_spec(s, df_final)
+                ]
+
+                # AI ranking layer (optional): re-order/re-title picks.
+                picks = ai.rank_charts(API_KEY, specs, types)
+                if picks:
+                    by_id = {s["id"]: s for s in specs}
+                    ordered, seen = [], set()
+                    for p in picks:
+                        spec = dict(by_id[p["id"]])
+                        if p["title"]:
+                            spec["title"] = p["title"]
+                        ordered.append(spec)
+                        seen.add(p["id"])
+                    ordered += [s for s in specs if s["id"] not in seen]
+                    specs = ordered
+                visible = [s["id"] for s in specs[: config.DEFAULT_CHART_COUNT]]
+
+                # Summary: AI narration of pandas-computed stats, or template.
+                stats = profiling.compute_summary_stats(df_final, types)
+                st.session_state.stats = stats
+                summary = ai.business_summary(API_KEY, stats)
+                st.session_state.summary_is_ai = summary is not None
+                st.session_state.summary_text = summary or ai.fallback_summary(
+                    stats
+                )
+
+                st.session_state.df_final = df_final
+                st.session_state.chart_specs = specs
+                st.session_state.visible_charts = visible
+                st.session_state.custom_kpis = []
+                # New dashboard → drop any toggle state from a previous one.
+                for k in [k for k in st.session_state if k.startswith("toggle_")]:
+                    del st.session_state[k]
+            st.session_state.step = 3
+            st.rerun()
 
 
 # --------------------------------------------------------------------------- #
