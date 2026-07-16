@@ -827,7 +827,7 @@ def detect_mixed_date_format(df: pd.DataFrame) -> list[dict]:
 
         day_first_evidence, month_first_evidence = 0, 0
         samples: list[str] = []
-        for v in s.head(500):
+        for v in s:
             m = _DATE_TRIPLE_RE.match(v)
             if not m:
                 continue
@@ -1182,16 +1182,24 @@ def apply_cleaning_fixes(df: pd.DataFrame, candidates: list[dict]) -> pd.DataFra
         elif c["action"] == "drop_rows":
             out = out[out[col].notna()]
 
+    # outlier and range_violation masks are computed against the original
+    # `df`, not the currently-mutated `out` — otherwise, when both fire on
+    # the same column, whichever runs first (outlier, here) overwrites the
+    # exact values the other's mask (e.g. "still negative?") was looking
+    # for, and the second approved fix silently becomes a no-op.
     for c in by_kind.get("outlier", []):
         col = c["column"]
         if col not in out.columns:
             continue
         lower, upper = c["detail"]["lower_bound"], c["detail"]["upper_bound"]
+        mask = ((df[col] < lower) | (df[col] > upper)).reindex(out.index).fillna(False)
         if c["action"] == "cap_to_bounds":
-            out[col] = out[col].clip(lower=lower, upper=upper)
+            # Assign the whole column (not just out.loc[mask, col]) so pandas
+            # can upcast an int64 column to float when the bounds aren't
+            # whole numbers — a masked subset assignment raises instead.
+            out[col] = out[col].where(~mask, out[col].clip(lower=lower, upper=upper))
         elif c["action"] == "drop_rows":
-            mask = (out[col] < lower) | (out[col] > upper)
-            out = out[~mask.fillna(False)]
+            out = out[~mask]
 
     for c in by_kind.get("range_violation", []):
         col = c["column"]
@@ -1199,12 +1207,13 @@ def apply_cleaning_fixes(df: pd.DataFrame, candidates: list[dict]) -> pd.DataFra
             continue
         rule = c["detail"]["rule"]
         if rule == "non_negative":
-            mask = out[col] < 0
+            mask = df[col] < 0
         elif rule == "percentage_bounds":
-            mask = (out[col] < 0) | (out[col] > 100)
+            mask = (df[col] < 0) | (df[col] > 100)
         else:
             continue
-        out.loc[mask.fillna(False), col] = np.nan
+        mask = mask.reindex(out.index).fillna(False)
+        out.loc[mask, col] = np.nan
 
     # logical_inconsistency candidates are always leave_as_is (see
     # evaluate_consistency_rules) — nothing to apply, review-only.

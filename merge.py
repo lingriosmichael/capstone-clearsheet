@@ -73,6 +73,16 @@ def suggest_join_keys(df_left: pd.DataFrame, df_right: pd.DataFrame,
     return (exact + others)[:max_candidates]
 
 
+def _format_numeric_key(v: float) -> str:
+    """Render a numeric join-key value losslessly: whole numbers as plain
+    integers (no scientific notation, no truncated digits — order IDs like
+    20250001234 must stay exactly that, not "2.025e+10"), fractional values
+    via repr() to keep full precision."""
+    if v == int(v):
+        return str(int(v))
+    return repr(v)
+
+
 def _normalize_join_key(series: pd.Series) -> pd.Series:
     """Normalize a text-vs-numeric join key without changing real text IDs.
 
@@ -84,7 +94,7 @@ def _normalize_join_key(series: pd.Series) -> pd.Series:
     numeric = pd.to_numeric(series, errors="coerce")
     out = series.astype(str).str.strip()
     numeric_like = numeric.notna()
-    out.loc[numeric_like] = numeric.loc[numeric_like].map(lambda v: format(v, "g"))
+    out.loc[numeric_like] = numeric.loc[numeric_like].map(_format_numeric_key)
     return out.mask(missing)
 
 
