@@ -191,3 +191,76 @@ def build_figure(df: pd.DataFrame, spec: dict):
 
     fig.update_layout(template="clearsheet", height=320, showlegend=False)
     return fig
+
+
+# --------------------------------------------------------------------------- #
+# Aggregated data package for the "Interpret" feature
+# --------------------------------------------------------------------------- #
+def chart_data_summary(df: pd.DataFrame, spec: dict) -> dict | None:
+    """The aggregates behind a chart, packaged for the LLM to describe.
+
+    Only computed values leave this function — for scatter, correlation and
+    ranges rather than the raw point pairs; for histogram, bin counts.
+    Returns None if the spec doesn't validate against the DataFrame.
+    """
+    if not validate_spec(spec, df):
+        return None
+    kind, x, y, agg = spec["type"], spec.get("x"), spec.get("y"), spec.get("agg")
+
+    if kind == "line":
+        data = df[[x, y]].dropna()
+        dates = pd.to_datetime(data[x], errors="coerce")
+        data = data.assign(**{x: dates}).dropna()
+        if data.empty:
+            return None
+        span_days = (data[x].max() - data[x].min()).days
+        if span_days > 92 or data[x].nunique() > 200:
+            series = data.set_index(x)[y].resample("MS").agg(agg)
+        else:
+            series = getattr(data.groupby(x)[y], agg)()
+        series = series.dropna()
+        points = [(k.strftime("%Y-%m-%d"), round(float(v), 2))
+                  for k, v in series.tail(36).items()]
+        return {"chart": "line", "metric": y, "aggregation": agg,
+                "period_points": points,
+                "first": points[0] if points else None,
+                "last": points[-1] if points else None,
+                "peak": (str(series.idxmax().date()), round(float(series.max()), 2)),
+                "low": (str(series.idxmin().date()), round(float(series.min()), 2))}
+
+    if kind == "bar":
+        data = df[[x, y]].dropna()
+        grouped = getattr(data.groupby(x)[y], agg)()
+        grouped = grouped.sort_values(ascending=False).head(MAX_BAR_CATEGORIES)
+        total = float(grouped.sum()) or 1.0
+        return {"chart": "bar", "metric": y, "by": x, "aggregation": agg,
+                "categories": [
+                    {"name": str(k), "value": round(float(v), 2),
+                     "share_pct": round(100 * float(v) / total, 1)}
+                    for k, v in grouped.items()]}
+
+    if kind == "scatter":
+        data = df[[x, y]].dropna()
+        xs = pd.to_numeric(data[x], errors="coerce")
+        ys = pd.to_numeric(data[y], errors="coerce")
+        both = pd.concat([xs, ys], axis=1).dropna()
+        if len(both) < 3:
+            return None
+        corr = float(both.corr().iloc[0, 1])
+        return {"chart": "scatter", "x": x, "y": y, "points_count": len(both),
+                "correlation": round(corr, 3),
+                "x_range": [round(float(both[x].min()), 2), round(float(both[x].max()), 2)],
+                "y_range": [round(float(both[y].min()), 2), round(float(both[y].max()), 2)]}
+
+    # histogram
+    values = pd.to_numeric(df[x], errors="coerce").dropna()
+    if values.empty:
+        return None
+    import numpy as np
+    counts, edges = np.histogram(values, bins=10)
+    return {"chart": "histogram", "metric": x, "values_count": int(len(values)),
+            "mean": round(float(values.mean()), 2),
+            "median": round(float(values.median()), 2),
+            "bins": [{"from": round(float(edges[i]), 2),
+                      "to": round(float(edges[i + 1]), 2),
+                      "count": int(c)} for i, c in enumerate(counts)]}
