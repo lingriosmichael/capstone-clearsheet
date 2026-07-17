@@ -6,6 +6,7 @@ profiling.py / charts.py, all AI calls in ai.py, all constants in config.py.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 
@@ -29,11 +30,13 @@ st.markdown(theme.GLOBAL_CSS, unsafe_allow_html=True)
 DEFAULTS = {
     "step": 1,            # 1=Upload, 2=Review, 3=Dashboard
     "df_raw": None,       # DataFrame as uploaded
+    "df_cleaned": None,   # df_raw after approved cleaning fixes, before schema
     "df_final": None,     # DataFrame after approved schema
     "file_hash": None,    # caching key for AI calls
     "profile": None,      # pandas profile dict
     "ai_review": None,    # validated LLM schema review (or None)
     "schema_editor": None,  # DataFrame backing st.data_editor
+    "cleaning_candidates": [],  # detected cleaning candidates (all kinds)
     "chart_specs": [],    # validated candidate specs
     "visible_charts": [],  # ids currently shown
     "summary_text": "",
@@ -67,12 +70,12 @@ MERGE_WIDGET_KEYS = [
 
 def init_state() -> None:
     for key, value in DEFAULTS.items():
-        st.session_state.setdefault(key, value)
+        st.session_state.setdefault(key, copy.deepcopy(value))
 
 
 def reset_app() -> None:
     for key, value in DEFAULTS.items():
-        st.session_state[key] = value
+        st.session_state[key] = copy.deepcopy(value)
     # Drop chart-toggle widget state so a new dataset starts fresh.
     for key in [k for k in st.session_state if k.startswith("toggle_")]:
         del st.session_state[key]
@@ -172,6 +175,270 @@ def build_schema_editor(profile: dict, ai_review: dict | None) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def prepare_cleaning_candidates(
+    df: pd.DataFrame, profile: dict
+) -> list[dict]:
+    """Build review candidates from deterministic checks plus optional AI."""
+    candidates = profile["cleaning_candidates"]
+
+    # Cross-column checks: the LLM only proposes WHAT relationship
+    # to check (from a fixed rule vocabulary, real column names
+    # only); pandas evaluates it against the real data — the LLM
+    # never asserts a violation itself. Skipped entirely if AI is
+    # unavailable, since there's no generic way to guess which
+    # columns relate to each other without that semantic step.
+    rules = ai.propose_consistency_rules(API_KEY, profile)
+    if rules:
+        consistency_candidates = profiling.evaluate_consistency_rules(df, rules)
+        if consistency_candidates:
+            profile["issues"].extend(
+                c["description"] for c in consistency_candidates
+            )
+            candidates = candidates + consistency_candidates
+
+    # Only ask the LLM to decide on candidates with a real choice
+    # — a single-option (always-leave-as-is) candidate has
+    # nothing to pick between.
+    decidable = [c for c in candidates if len(c["allowed_actions"]) > 1]
+    ai_fixes = ai.review_cleaning_fixes(API_KEY, decidable)
+    for c in candidates:
+        override = (ai_fixes or {}).get(c["id"])
+        if override:
+            c["action"] = override["action"]
+            c["reason"] = override["reason"] or c["reason"]
+        # Freeze the recommendation before any user decision, so
+        # the Apply button always knows what "Apply" means.
+        c["recommended_action"] = c["action"]
+        c["status"] = "pending"
+        # No silent default: nothing is actually applied unless
+        # the user explicitly accepts it in Step 2.
+        if c["recommended_action"] != "leave_as_is":
+            c["action"] = "leave_as_is"
+    return candidates
+
+
+ACTION_LABELS = {
+    "treat_as_missing": "Treat as missing",
+    "map_to_canonical": "Merge into the common value",
+    "normalize_to_canonical": "Merge into the common format",
+    "drop_duplicates": "Drop duplicate rows",
+    "fill_mean": "Fill with mean",
+    "fill_median": "Fill with median",
+    "drop_rows": "Drop affected rows",
+    "cap_to_bounds": "Cap to IQR bounds",
+    "parse_day_first": "Parse as day-first (DD/MM/YYYY)",
+    "parse_month_first": "Parse as month-first (MM/DD/YYYY)",
+    "leave_as_is": "Leave as-is",
+}
+
+# Kinds shown together with a plain apply/reject checkbox-style row (safe,
+# binary fixes). Everything else gets its own heading below.
+QUICK_FIX_KINDS = (
+    "duplicate_rows",
+    "sentinel_missing",
+    "typo",
+    "formatting_variant",
+)
+
+KIND_HEADINGS = {
+    "semantic_category_merge": "Semantic category merges",
+    "mixed_type": "Mixed data types",
+    "missing_numeric": "Missing numeric values",
+    "outlier": "Statistical outliers",
+    "mixed_date_format": "Ambiguous date formats",
+    "range_violation": "Implausible values",
+    "logical_inconsistency": "Cross-column consistency",
+}
+
+
+def render_cleaning_row(c: dict) -> None:
+    """One suggestion: description (+ AI reasoning) and an explicit decision.
+
+    Nothing is applied by default — the candidate's 'action' starts (and
+    stays) "leave_as_is" until the user actively clicks Apply. Once a
+    decision is made, the buttons are replaced with a locked-in confirmation
+    so it's clear the choice has been made — Reject requires an extra
+    confirm step since it means deliberately ignoring the recommendation.
+
+    A candidate whose recommendation is already "leave as-is" (e.g. an
+    outlier the AI decided not to touch) has nothing to decide — it's shown
+    as information only, no buttons.
+    """
+    recommended = c["recommended_action"]
+    with st.container(border=True):
+        cols = st.columns([2, 5, 1, 1])
+        with cols[0]:
+            st.markdown(f"**{c['column'] or 'All rows'}**")
+        with cols[1]:
+            st.write(c["description"])
+            if recommended == "leave_as_is":
+                st.caption(f"🤖 {c['reason']}")
+            else:
+                st.caption(f"🤖 Suggests: {ACTION_LABELS[recommended]} — {c['reason']}")
+
+        if recommended == "leave_as_is":
+            with cols[2]:
+                if len(c["allowed_actions"]) == 1:
+                    st.caption("Flagged for review")
+                else:
+                    st.caption("No fix needed")
+            return
+
+        status = c.get("status", "pending")
+        if status == "pending":
+            with cols[2]:
+                if st.button("Apply", key=f"apply_{c['id']}", use_container_width=True):
+                    c["action"] = recommended
+                    c["status"] = "applied"
+                    st.rerun()
+            with cols[3]:
+                if st.button("Reject", key=f"reject_{c['id']}", use_container_width=True):
+                    c["status"] = "confirm_reject"
+                    st.rerun()
+        elif status == "confirm_reject":
+            with cols[1]:
+                st.warning("Leave this data as-is and ignore the suggestion?")
+            with cols[2]:
+                if st.button(
+                    "Yes, reject", key=f"confirm_reject_{c['id']}",
+                    type="primary", use_container_width=True,
+                ):
+                    c["action"] = "leave_as_is"
+                    c["status"] = "rejected"
+                    st.rerun()
+            with cols[3]:
+                if st.button("Cancel", key=f"cancel_reject_{c['id']}", use_container_width=True):
+                    c["status"] = "pending"
+                    st.rerun()
+        elif status == "applied":
+            with cols[2]:
+                st.caption("✅ Applied")
+        elif status == "rejected":
+            with cols[2]:
+                st.caption("↩ Left as-is")
+
+
+def _semantic_group_widget_key(candidates: list[dict]) -> str:
+    first = candidates[0]
+    canonical = first["detail"]["canonical_value"]
+    members = [
+        item["value"] for item in first["detail"].get("cluster_members", [])
+    ]
+    payload = "|".join([str(first["column"]), canonical, *members])
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def render_semantic_merge_group(candidates: list[dict]) -> None:
+    """Render one semantic-alias cluster as a single review card."""
+    first = candidates[0]
+    canonical = first["detail"]["canonical_value"]
+    group_key = _semantic_group_widget_key(candidates)
+    recommended = [
+        c for c in candidates if c["recommended_action"] == "map_to_canonical"
+    ]
+    statuses = {c.get("status", "pending") for c in candidates}
+    if "confirm_reject" in statuses:
+        group_status = "confirm_reject"
+    elif statuses == {"applied"}:
+        group_status = "applied"
+    elif statuses == {"rejected"}:
+        group_status = "rejected"
+    else:
+        group_status = "pending"
+
+    def apply_group_recommendation() -> None:
+        for cand in candidates:
+            cand["action"] = cand["recommended_action"]
+            cand["status"] = "applied"
+
+    def reject_group_recommendation() -> None:
+        for cand in candidates:
+            cand["action"] = "leave_as_is"
+            cand["status"] = "rejected"
+
+    with st.container(border=True):
+        cols = st.columns([2, 5, 1, 1])
+        with cols[0]:
+            st.markdown(f"**{first['column']}**")
+        with cols[1]:
+            aliases = ", ".join(
+                f"{cand['detail']['variant_value']} ({cand['detail']['variant_count']})"
+                for cand in candidates
+            )
+            st.write(
+                f"Possible semantic aliases can be merged into **{canonical}**."
+            )
+            st.caption(f"Aliases in this cluster: {aliases}")
+            if recommended:
+                suggested = ", ".join(
+                    cand["detail"]["variant_value"] for cand in recommended
+                )
+                st.caption(
+                    f"🤖 Suggests merging into '{canonical}': {suggested}."
+                )
+                for cand in recommended:
+                    st.caption(
+                        f"• {cand['detail']['variant_value']}: {cand['reason']}"
+                    )
+            else:
+                st.caption(
+                    "🤖 No merge recommended automatically. Review the aliases manually."
+                )
+
+        if not recommended:
+            with cols[2]:
+                st.caption("No fix needed")
+            return
+
+        if group_status == "pending":
+            with cols[2]:
+                if st.button(
+                    "Apply all",
+                    key=f"apply_semantic_{group_key}",
+                    use_container_width=True,
+                ):
+                    apply_group_recommendation()
+                    st.rerun()
+            with cols[3]:
+                if st.button(
+                    "Reject all",
+                    key=f"reject_semantic_{group_key}",
+                    use_container_width=True,
+                ):
+                    for cand in candidates:
+                        cand["status"] = "confirm_reject"
+                    st.rerun()
+        elif group_status == "confirm_reject":
+            with cols[1]:
+                st.warning(
+                    f"Leave all aliases in this cluster as-is instead of merging into '{canonical}'?"
+                )
+            with cols[2]:
+                if st.button(
+                    "Yes, reject",
+                    key=f"confirm_reject_semantic_{group_key}",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    reject_group_recommendation()
+                    st.rerun()
+            with cols[3]:
+                if st.button(
+                    "Cancel",
+                    key=f"cancel_reject_semantic_{group_key}",
+                    use_container_width=True,
+                ):
+                    for cand in candidates:
+                        cand["status"] = "pending"
+                    st.rerun()
+        elif group_status == "applied":
+            with cols[2]:
+                st.caption("✅ Applied")
+        elif group_status == "rejected":
+            with cols[2]:
+                st.caption("↩ Left as-is")
+
+
 def step_upload() -> None:
     if st.session_state.show_merge:
         step_merge_panel()
@@ -215,6 +482,7 @@ def step_upload() -> None:
                     profile = profiling.profile_dataframe(df)
                     ai_review = ai.review_schema(API_KEY, profile)
                     schema_editor = build_schema_editor(profile, ai_review)
+                    candidates = prepare_cleaning_candidates(df, profile)
             except Exception:
                 st.error(
                     "Something went wrong analyzing your data. Try again, "
@@ -224,6 +492,7 @@ def step_upload() -> None:
             st.session_state.profile = profile
             st.session_state.ai_review = ai_review
             st.session_state.schema_editor = schema_editor
+            st.session_state.cleaning_candidates = candidates
             st.session_state.step = 2
             st.rerun()
 
@@ -422,6 +691,33 @@ def step_review() -> None:
             for issue in issues:
                 st.write(f"- {issue}")
 
+    candidates = st.session_state.cleaning_candidates
+    if candidates:
+        with st.expander(
+            f"🧹 {len(candidates)} data cleaning suggestion(s)", expanded=True
+        ):
+            st.caption(
+                "Nothing is changed until you decide. Apply a suggestion to "
+                "accept it, or reject it to leave that data as-is."
+            )
+            quick = [c for c in candidates if c["kind"] in QUICK_FIX_KINDS]
+            for c in quick:
+                render_cleaning_row(c)
+            for kind, heading in KIND_HEADINGS.items():
+                kind_candidates = [c for c in candidates if c["kind"] == kind]
+                if not kind_candidates:
+                    continue
+                st.markdown(f"**{heading}**")
+                if kind == "semantic_category_merge":
+                    groups: dict[str, list[dict]] = {}
+                    for c in kind_candidates:
+                        groups.setdefault(_semantic_group_widget_key([c]), []).append(c)
+                    for grouped_candidates in groups.values():
+                        render_semantic_merge_group(grouped_candidates)
+                else:
+                    for c in kind_candidates:
+                        render_cleaning_row(c)
+
     edited = st.data_editor(
         st.session_state.schema_editor,
         hide_index=True,
@@ -458,10 +754,24 @@ def step_review() -> None:
                 }
                 for _, row in edited.iterrows()
             ]
-            with st.spinner("Building your dashboard…"):
-                df_final = profiling.apply_schema(
-                    st.session_state.df_raw, schema
+            duplicate_labels = profiling.duplicate_schema_labels(schema)
+            if duplicate_labels:
+                shown = ", ".join(f"'{label}'" for label in duplicate_labels)
+                st.error(
+                    "Display labels must be unique before building the "
+                    f"dashboard. Rename: {shown}."
                 )
+                return
+            with st.spinner("Building your dashboard…"):
+                # Each candidate's 'action' already reflects the user's
+                # Apply/Reject decisions (or the AI/deterministic default,
+                # for anything the user didn't touch).
+                df_cleaned = profiling.apply_cleaning_fixes(
+                    st.session_state.df_raw, candidates
+                )
+                st.session_state.df_cleaned = df_cleaned
+
+                df_final = profiling.apply_schema(df_cleaned, schema)
                 types = profiling.schema_types(schema)
 
                 # Heuristic candidates, validated against the real frame.
