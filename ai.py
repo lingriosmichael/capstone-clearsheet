@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 
 from config import (
     DEFAULT_CHART_COUNT,
@@ -38,35 +39,71 @@ def _client(api_key: str):
     return Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS)
 
 
-def _chat(api_key: str, system: str, user: str) -> str | None:
-    """One chat completion; returns raw text or None on any failure."""
+def _chat(api_key: str, system: str, user: str,
+          json_mode: bool = False) -> str | None:
+    """One chat completion; returns raw text or None on any failure.
+
+    json_mode uses the provider's native JSON output mode (guaranteed
+    syntactically valid JSON); if the model rejects that parameter, we
+    silently fall back to a plain call so nothing new can break.
+    """
     try:
         client = _client(api_key)
-        resp = client.chat.completions.create(
+        kwargs = dict(
             model=GROQ_MODEL,
-            max_tokens=1200,
+            max_tokens=2000,
             temperature=0.3,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         )
+        if json_mode:
+            try:
+                resp = client.chat.completions.create(
+                    response_format={"type": "json_object"}, **kwargs)
+                return resp.choices[0].message.content
+            except Exception as e:
+                print(f"[AI DEBUG] json-mode call failed: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
+        resp = client.chat.completions.create(**kwargs)
         return resp.choices[0].message.content
-    except Exception:
+    except Exception as e:
+        print(f"[AI DEBUG] chat call failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
         return None
 
 
+def _extract_json(raw: str) -> dict | list | None:
+    """Parse JSON out of a model reply, tolerating fences and prose
+    wrappers ('Here is the JSON: {...}')."""
+    cleaned = _JSON_FENCE_RE.sub("", raw).strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start, end = cleaned.find(open_ch), cleaned.rfind(close_ch)
+        if start != -1 and end > start:
+            try:
+                return json.loads(cleaned[start:end + 1])
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
 def _chat_json(api_key: str, system: str, user: str) -> dict | list | None:
-    """Chat expecting strict JSON. Strips fences, retries once, else None."""
+    """Chat expecting strict JSON. JSON mode + tolerant parsing, retries
+    once, else None."""
     for _ in range(1 + GROQ_MAX_RETRIES):
-        raw = _chat(api_key, system, user)
+        raw = _chat(api_key, system, user, json_mode=True)
         if raw is None:
             continue
-        cleaned = _JSON_FENCE_RE.sub("", raw).strip()
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            continue
+        result = _extract_json(raw)
+        if result is not None:
+            return result
+        print(f"[AI DEBUG] unparseable JSON reply (first 300 chars): "
+              f"{raw[:300]!r}", file=sys.stderr)
     return None
 
 
@@ -360,3 +397,260 @@ def fallback_summary(stats: dict) -> str:
             "from the charts."
         )
     return " ".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# 6) Dashboard assistant — full chat protocol (simplified all-intent version)
+# --------------------------------------------------------------------------- #
+# One strict-JSON response per user message: {"intent", "spec", "message"}.
+# Live intents: create, modify, remove, filter, undo, reset, answer_question,
+# clarify, refuse. Unknown intents are coerced to a refusal.
+
+ASSISTANT_INTENTS_LIVE = ("create", "modify", "remove", "filter", "undo",
+                          "reset", "answer_question", "clarify", "refuse")
+_KPI_AGG_NAMES = ["sum", "average", "median", "min", "max"]
+_FILTER_OPS = ["equals", "not_equals", "in", "not_in",
+               "greater_than", "less_than"]
+_QUERY_AGGS = ["sum", "average", "median", "min", "max", "count"]
+
+_ASSISTANT_SYSTEM = (
+    "You are ClearSheet's dashboard assistant. The user controls and questions "
+    "a spreadsheet dashboard by chatting with you. You NEVER compute values, "
+    "never write code, and act strictly within the provided columns and "
+    "dashboard elements. You receive: column names/types, the current "
+    "dashboard elements (with ids), currently active filters, and recent "
+    "turns. Respond ONLY with valid JSON, no prose, no fences. Schema: "
+    '{"intent": string, "spec": object or null, "message": string (1-2 '
+    "friendly sentences shown in chat)}. Intents:\n"
+    "create — add a chart or scorecard. spec is ONE of:\n"
+    '  {"kind": "chart", "type": "line"|"bar"|"scatter"|"histogram", '
+    '"x": string, "y": string or null (null only for histogram), '
+    '"agg": "sum"|"mean"|"count", "title": string (short)}\n'
+    '  {"kind": "scorecard", "column": string (number column), '
+    '"agg": ' + json.dumps(_KPI_AGG_NAMES) + ', "label": string} '
+    '(e.g. "scorecard for total conversions" -> {"kind": "scorecard", '
+    '"column": "conversions", "agg": "sum", "label": "Total conversions"})\n'
+    "  (date+number -> line, category+number -> bar, number+number -> "
+    "scatter, one number -> histogram)\n"
+    'modify — change an existing chart. spec: {"target_id": string (must '
+    'exactly match a dashboard chart id), "changes": object with any of '
+    'type/x/y/agg/title}. Scorecards cannot be modified yet — refuse those.\n'
+    'remove — hide an element. spec: {"target_id": string (chart or '
+    "scorecard id)}. If a reference like 'the line chart' matches several "
+    "elements, use intent clarify and list the matching titles instead of "
+    "guessing.\n"
+    'filter — narrow the WHOLE dashboard. spec: {"column": string, "op": '
+    + json.dumps(_FILTER_OPS) + ', "value": scalar, or list for in/not_in}. '
+    "For a year on a date column use op equals with the year number "
+    '(e.g. {"column": "date", "op": "equals", "value": 2026}).\n'
+    'undo — revert the most recent assistant action. spec: null.\n'
+    'reset — spec: {"what": "filters"} to clear all filters or '
+    '{"what": "dashboard"} to restore the dashboard to its approved state.\n'
+    "answer_question — a factual question answerable from the data. spec: "
+    '{"agg": ' + json.dumps(_QUERY_AGGS) + ', "metric": string (number '
+    'column; null only when agg is count), "group_by": string or null, '
+    '"filters": [filter specs as above] or null, "sort": "desc"|"asc", '
+    '"top_n": int (<=10)}. The software computes the answer; your message '
+    "is shown BEFORE the computed result, so keep it to a short lead-in "
+    'like "Here is what the data says:". Never state numbers yourself.\n'
+    "clarify — the request is ambiguous; ask ONE short question. spec: null.\n"
+    "refuse — impossible or out of bounds (unknown columns, derived/computed "
+    "columns, forecasts, anything outside this dataset, off-topic). spec: "
+    "null; explain kindly and list available columns when columns were the "
+    "problem.\n"
+    "Never invent columns, ids, numbers, or capabilities. When in doubt "
+    "between guessing and clarifying, clarify."
+)
+
+
+_KPI_AGG_SYNONYMS = {"total": "sum", "avg": "average", "mean": "average"}
+_CHART_AGG_SYNONYMS = {"total": "sum", "average": "mean", "avg": "mean"}
+
+
+def _columns_refusal(name, types) -> dict:
+    cols = ", ".join(types)
+    return {"intent": "refuse", "spec": None,
+            "message": (f"I couldn't find a column called '{name}' in this "
+                        f"data. Available columns: {cols}.")}
+
+
+def _check_filter_spec(spec, types) -> dict | None:
+    if not isinstance(spec, dict):
+        return None
+    if spec.get("column") not in types or spec.get("op") not in _FILTER_OPS:
+        return None
+    value = spec.get("value")
+    if spec["op"] in ("in", "not_in"):
+        if not isinstance(value, list) or not value:
+            return None
+    elif value is None or isinstance(value, (list, dict)):
+        return None
+    return {"column": spec["column"], "op": spec["op"], "value": value}
+
+
+def assistant_turn(
+    api_key: str | None,
+    message: str,
+    types: dict[str, str],
+    dashboard: list[dict],
+    filters: list[dict] | None = None,
+    history: list[dict] | None = None,
+) -> dict:
+    """One chat turn. Always returns a safe dict, never raises.
+
+    Specs are pre-checked here (columns, ids, whitelisted values); app.py
+    re-validates charts/filters/queries against the real DataFrame before
+    anything reaches the dashboard.
+    """
+    fallback = {
+        "intent": "refuse", "spec": None,
+        "message": ("Sorry — I couldn't process that just now. Please try "
+                    "rephrasing, or use the manual controls in the sidebar."),
+    }
+    if not is_available(api_key) or not message.strip():
+        return fallback
+
+    payload = {
+        "columns": types,
+        "dashboard": dashboard,
+        "active_filters": filters or [],
+        "history": (history or [])[-8:],
+        "user_message": message.strip()[:400],
+    }
+    result = _chat_json(api_key, _ASSISTANT_SYSTEM, json.dumps(payload))
+    if not isinstance(result, dict):
+        return fallback
+
+    intent = result.get("intent")
+    chat_message = str(result.get("message") or "").strip()[:500]
+    spec = result.get("spec")
+    valid_ids = {d["id"] for d in dashboard}
+
+    if intent in ("clarify", "refuse"):
+        return {"intent": intent, "spec": None,
+                "message": chat_message or fallback["message"]}
+
+    if intent == "undo":
+        return {"intent": "undo", "spec": None,
+                "message": chat_message or "Undoing the last change."}
+
+    if intent == "reset":
+        what = (spec or {}).get("what")
+        if what not in ("filters", "dashboard"):
+            return fallback
+        return {"intent": "reset", "spec": {"what": what},
+                "message": chat_message or f"Resetting {what}."}
+
+    if intent == "filter":
+        clean = _check_filter_spec(spec, types)
+        if clean is None:
+            bad = (spec or {}).get("column") if isinstance(spec, dict) else None
+            if bad is not None and bad not in types:
+                return _columns_refusal(bad, types)
+            return fallback
+        return {"intent": "filter", "spec": clean,
+                "message": chat_message or "Filter applied."}
+
+    if intent == "remove":
+        if not isinstance(spec, dict) or spec.get("target_id") not in valid_ids:
+            return fallback
+        return {"intent": "remove", "spec": {"target_id": spec["target_id"]},
+                "message": chat_message or "Removed it."}
+
+    if intent == "modify":
+        if not isinstance(spec, dict) or spec.get("target_id") not in valid_ids:
+            return fallback
+        changes = spec.get("changes")
+        if not isinstance(changes, dict) or not changes:
+            return fallback
+        allowed = {k: v for k, v in changes.items()
+                   if k in ("type", "x", "y", "agg", "title")}
+        for key in ("x", "y"):
+            if key in allowed and allowed[key] is not None and allowed[key] not in types:
+                return fallback
+        if not allowed:
+            return fallback
+        return {"intent": "modify",
+                "spec": {"target_id": spec["target_id"], "changes": allowed},
+                "message": chat_message or "Updated the chart."}
+
+    if intent == "answer_question":
+        if not isinstance(spec, dict) or spec.get("agg") not in _QUERY_AGGS:
+            return fallback
+        metric = spec.get("metric")
+        if spec["agg"] != "count" and metric not in types:
+            return _columns_refusal(metric, types)
+        group_by = spec.get("group_by")
+        if group_by is not None and group_by not in types:
+            return _columns_refusal(group_by, types)
+        q_filters = []
+        for f in spec.get("filters") or []:
+            cf = _check_filter_spec(f, types)
+            if cf is None:
+                return fallback
+            q_filters.append(cf)
+        clean = {"agg": spec["agg"], "metric": metric, "group_by": group_by,
+                 "filters": q_filters, "sort": spec.get("sort") or "desc",
+                 "top_n": spec.get("top_n") or 5}
+        return {"intent": "answer_question", "spec": clean,
+                "message": chat_message or "Here's what the data says:"}
+
+    if intent == "create":
+        if not isinstance(spec, dict):
+            return fallback
+        kind = spec.get("kind")
+        if kind == "chart":
+            raw_agg = str(spec.get("agg") or "sum").lower()
+            clean = {"kind": "chart", "type": spec.get("type"),
+                     "x": spec.get("x"), "y": spec.get("y"),
+                     "agg": _CHART_AGG_SYNONYMS.get(raw_agg, raw_agg),
+                     "title": str(spec.get("title") or "")[:80]}
+            if clean["x"] not in types:
+                return _columns_refusal(clean["x"], types)
+            if clean["y"] is not None and clean["y"] not in types:
+                return _columns_refusal(clean["y"], types)
+            return {"intent": "create", "spec": clean,
+                    "message": chat_message or "Added it to your dashboard."}
+        if kind == "scorecard":
+            if spec.get("column") not in types:
+                return _columns_refusal(spec.get("column"), types)
+            agg = str(spec.get("agg") or "").lower()
+            agg = _KPI_AGG_SYNONYMS.get(agg, agg)
+            spec["agg"] = agg
+            if agg not in _KPI_AGG_NAMES:
+                return {"intent": "refuse", "spec": None,
+                        "message": ("I can build scorecards with sum, average, "
+                                    "median, min or max — try e.g. "
+                                    "'scorecard for total conversions'.")}
+            clean = {"kind": "scorecard", "column": spec["column"],
+                     "agg": spec["agg"],
+                     "label": str(spec.get("label") or "")[:60]}
+            return {"intent": "create", "spec": clean,
+                    "message": chat_message or "Added it to your dashboard."}
+        return fallback
+
+    return fallback
+
+
+# --------------------------------------------------------------------------- #
+# 7) Chart interpretation — describe the aggregates behind one chart
+# --------------------------------------------------------------------------- #
+_INTERPRET_SYSTEM = (
+    "You are a friendly business analyst. You receive the aggregated data "
+    "behind ONE dashboard chart (already computed programmatically) plus the "
+    "chart's title. Write 2-3 plain sentences describing what the chart "
+    "shows: the standout values, rough proportions, and the overall pattern. "
+    "Use ONLY the numbers provided — never invent, extrapolate, or round "
+    "beyond what is given. Do NOT speculate about causes, reasons, or "
+    "business context; describe, don't explain why. No headings, bullets, "
+    "or markdown — just prose."
+)
+
+
+def interpret_chart(api_key: str | None, title: str, data: dict) -> str | None:
+    """2-3 sentence description of a chart's aggregates, or None on failure."""
+    if not is_available(api_key) or not data:
+        return None
+    payload = {"title": title, "data": data}
+    text = _chat(api_key, _INTERPRET_SYSTEM, json.dumps(payload))
+    return text.strip()[:600] if text else None

@@ -234,6 +234,30 @@ section[data-testid="stSidebar"] .element-container {{
 }}
 .side-status .dot.on  {{ background: {PALETTE["green_text"]}; }}
 .side-status .dot.off {{ background: {PALETTE["amber"]}; }}
+
+/* Assistant chat ---------------------------------------------------------- */
+.chat-msg {{
+    font-size: 13px; line-height: 1.5;
+    border-radius: 12px; padding: 8px 11px;
+    margin: 2px 0;
+}}
+.chat-msg.user {{
+    background: {PALETTE["green_soft"]}; color: {PALETTE["ink"]};
+    border: 1px solid {PALETTE["border"]};
+}}
+.chat-msg.ai {{
+    background: {PALETTE["cream"]}; color: {PALETTE["ink"]};
+    border: 1px solid {PALETTE["border"]};
+}}
+
+/* Chart interpretation strip --------------------------------------------- */
+.chart-interpret {{
+    font-size: 13px; line-height: 1.55; color: {PALETTE["ink"]};
+    background: {PALETTE["cream"]};
+    border: 1px solid {PALETTE["border"]};
+    border-radius: 10px; padding: 9px 12px; margin: 2px 4px 10px 4px;
+}}
+.chart-interpret .summary-pill {{ margin-right: 6px; }}
 </style>
 """
 

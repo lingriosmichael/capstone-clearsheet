@@ -7,6 +7,7 @@ profiling.py / charts.py, all AI calls in ai.py, all constants in config.py.
 from __future__ import annotations
 
 import copy
+import json
 import hashlib
 import io
 
@@ -19,6 +20,7 @@ import config
 import merge
 import profiling
 import theme
+import views
 
 st.set_page_config(page_title="ClearSheet", page_icon="📊", layout="wide")
 st.markdown(theme.GLOBAL_CSS, unsafe_allow_html=True)
@@ -45,6 +47,14 @@ DEFAULTS = {
     "custom_chart_count": 0,
     "custom_kpis": [],       # user-added scorecard specs
     "custom_kpi_count": 0,
+    "types": {},             # approved column types (context for the assistant)
+    "chat_history": [],      # assistant transcript: [{"role", "content"}]
+    "filters": [],           # active global filter specs
+    "dash_undo": None,       # snapshot for one-level undo of chat actions
+    "approved_state": None,  # dashboard state as of approval (for reset)
+    "interpretations": {},   # cache: (chart id + filters) -> AI description
+    "interp_hidden": [],     # cache keys the user closed (reopen is free)
+    "hidden_kpis": [],       # scorecard ids hidden by toggle or chat (durable)
     # --- Merge Tables (optional detour off Upload) ---
     "show_merge": False,        # whether Upload is currently showing the merge panel
     "df_right": None,           # second uploaded DataFrame, pre-merge
@@ -808,6 +818,15 @@ def step_review() -> None:
                 st.session_state.chart_specs = specs
                 st.session_state.visible_charts = visible
                 st.session_state.custom_kpis = []
+                st.session_state.types = types
+                st.session_state.chat_history = []
+                st.session_state.filters = []
+                st.session_state.hidden_kpis = []
+                st.session_state.dash_undo = None
+                st.session_state.approved_state = {
+                    "chart_specs": copy.deepcopy(specs),
+                    "visible_charts": list(visible),
+                }
                 # New dashboard → drop any toggle state from a previous one.
                 for k in [k for k in st.session_state if k.startswith("toggle_")]:
                     del st.session_state[k]
@@ -818,32 +837,284 @@ def step_review() -> None:
 # --------------------------------------------------------------------------- #
 # STEP 3 — Dashboard
 # --------------------------------------------------------------------------- #
+def current_types(df: pd.DataFrame) -> dict[str, str]:
+    """Approved schema types; derived from dtypes if state predates them."""
+    if st.session_state.types:
+        return st.session_state.types
+    out = {}
+    for c in df.columns:
+        if pd.api.types.is_datetime64_any_dtype(df[c]):
+            out[c] = "date"
+        elif pd.api.types.is_numeric_dtype(df[c]):
+            out[c] = "number"
+        else:
+            out[c] = "category"
+    return out
+
+
+def dashboard_config(kpis: list[dict], specs: list[dict]) -> list[dict]:
+    """Compact description of what's on screen, sent to the assistant."""
+    elements = [{"id": k["id"], "kind": "scorecard", "title": k["label"]}
+                for k in kpis]
+    elements += [{"id": s["id"], "kind": "chart", "type": s["type"],
+                  "x": s.get("x"), "y": s.get("y"), "title": s["title"]}
+                 for s in specs]
+    return elements
+
+
+def apply_chat_create(df: pd.DataFrame, spec: dict) -> str | None:
+    """Apply a validated create-spec from the assistant.
+
+    Returns None on success, or a user-facing failure message. Chart specs
+    pass the exact same charts.validate_spec gate as every other chart.
+    """
+    if spec["kind"] == "scorecard":
+        st.session_state.custom_kpi_count += 1
+        st.session_state.custom_kpis.append({
+            "id": f"kpi_custom_{st.session_state.custom_kpi_count}",
+            "column": spec["column"], "agg": spec["agg"],
+            "label": spec["label"]
+            or f"{spec['agg'].title()} {spec['column']}",
+        })
+        return None
+
+    chart = {"id": f"custom_{st.session_state.custom_chart_count + 1}",
+             "type": spec["type"], "x": spec["x"], "y": spec["y"],
+             "agg": spec["agg"],
+             "title": spec["title"]
+             or (f"{spec['y']} by {spec['x']}" if spec["y"]
+                 else f"Distribution of {spec['x']}")}
+    if not charts.validate_spec(chart, df):
+        cols = ", ".join(df.columns)
+        return (f"I couldn't build that chart with this data. "
+                f"Available columns: {cols}.")
+    st.session_state.custom_chart_count += 1
+    st.session_state.chart_specs.append(chart)
+    st.session_state.visible_charts.append(chart["id"])
+    return None
+
+
+def _dash_snapshot() -> dict:
+    return {
+        "chart_specs": copy.deepcopy(st.session_state.chart_specs),
+        "visible_charts": list(st.session_state.visible_charts),
+        "custom_kpis": copy.deepcopy(st.session_state.custom_kpis),
+        "filters": copy.deepcopy(st.session_state.filters),
+        "hidden_kpis": list(st.session_state.hidden_kpis),
+    }
+
+
+def _dash_restore(snap: dict) -> None:
+    st.session_state.chart_specs = snap["chart_specs"]
+    st.session_state.visible_charts = snap["visible_charts"]
+    st.session_state.custom_kpis = snap["custom_kpis"]
+    st.session_state.filters = snap["filters"]
+    st.session_state.hidden_kpis = snap.get("hidden_kpis", [])
+
+
+def apply_chat_turn(df_full: pd.DataFrame, df_view: pd.DataFrame,
+                    turn: dict) -> str:
+    """Apply one validated assistant turn. Returns the chat reply.
+
+    Mutating intents snapshot state first (one-level undo). Every path
+    returns a message — silent failures are prohibited.
+    """
+    intent, spec = turn["intent"], turn["spec"]
+    reply = turn["message"]
+
+    if intent in ("clarify", "refuse"):
+        return reply
+
+    if intent == "undo":
+        snap = st.session_state.dash_undo
+        if snap is None:
+            return "There's nothing to undo yet."
+        _dash_restore(snap)
+        st.session_state.dash_undo = None
+        return reply
+
+    if intent == "answer_question":
+        # Questions respect the current filtered view, plus their own filters.
+        result = views.run_query(df_view, spec)
+        if result is None:
+            cols = ", ".join(df_full.columns)
+            return (f"I couldn't compute that from this data. "
+                    f"Available columns: {cols}.")
+        return reply + "\n" + views.format_answer(spec, result, theme.compact)
+
+    # ---- mutating intents below: snapshot for undo -------------------------
+    snap = _dash_snapshot()
+
+    if intent == "filter":
+        if not views.validate_filter(spec, df_full):
+            return ("That filter doesn't match the data. Available columns: "
+                    + ", ".join(df_full.columns) + ".")
+        st.session_state.filters.append(spec)
+        st.session_state.dash_undo = snap
+        remaining = len(views.apply_filters(df_full, st.session_state.filters))
+        if remaining == 0:
+            reply += " Heads up: no rows match the active filters."
+        return reply
+
+    if intent == "reset":
+        if spec["what"] == "filters":
+            st.session_state.filters = []
+            st.session_state.dash_undo = snap
+            return reply
+        approved = st.session_state.approved_state
+        if approved is None:
+            return "I don't have an approved state to reset to."
+        st.session_state.chart_specs = copy.deepcopy(approved["chart_specs"])
+        st.session_state.visible_charts = list(approved["visible_charts"])
+        st.session_state.custom_kpis = []
+        st.session_state.filters = []
+        st.session_state.hidden_kpis = []
+        for k in [k for k in st.session_state if k.startswith("toggle_")]:
+            del st.session_state[k]
+        st.session_state.dash_undo = snap
+        return reply
+
+    if intent == "remove":
+        target = spec["target_id"]
+        st.session_state[f"toggle_{target}"] = False
+        if target.startswith("kpi"):
+            if target not in st.session_state.hidden_kpis:
+                st.session_state.hidden_kpis.append(target)
+        elif target in st.session_state.visible_charts:
+            st.session_state.visible_charts.remove(target)
+        st.session_state.dash_undo = snap
+        return reply
+
+    if intent == "modify":
+        target = spec["target_id"]
+        for i, chart in enumerate(st.session_state.chart_specs):
+            if chart["id"] == target:
+                candidate = {**chart, **spec["changes"], "id": target}
+                if not charts.validate_spec(candidate, df_full):
+                    return ("That change isn't possible with this data — "
+                            "the chart was left as it is.")
+                st.session_state.chart_specs[i] = candidate
+                st.session_state.dash_undo = snap
+                return reply
+        return "I couldn't find that chart — it may be a scorecard, which I can't modify yet."
+
+    if intent == "create":
+        failure = apply_chat_create(df_full, spec)
+        if failure:
+            return failure
+        st.session_state.dash_undo = snap
+        return reply
+
+    return reply
+
+
+def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
+    """On-demand AI description under a chart. Cached per chart + filter
+    state so re-clicks are free and the text can't outlive the view it
+    describes. Closable; reopening a closed one comes from the cache.
+    Hidden entirely without an API key."""
+    if not AI_ON:
+        return
+    cache_key = json.dumps([spec, st.session_state.filters],
+                           sort_keys=True, default=str)
+    cached = st.session_state.interpretations.get(cache_key)
+    hidden = cache_key in st.session_state.interp_hidden
+
+    if cached and not hidden:
+        text_col, close_col = st.columns([11, 1])
+        with text_col:
+            st.markdown(
+                f'<div class="chart-interpret">'
+                f'<span class="summary-pill">AI</span> {cached}</div>',
+                unsafe_allow_html=True,
+            )
+        with close_col:
+            if st.button("✕", key=f"interp_close_{spec['id']}",
+                         help="Hide this interpretation"):
+                st.session_state.interp_hidden.append(cache_key)
+                st.rerun()
+        return
+
+    if st.button("✦ Interpret", key=f"interpret_{spec['id']}"):
+        if cached:  # was closed — reopen from cache, no new AI call
+            st.session_state.interp_hidden.remove(cache_key)
+            st.rerun()
+        with st.spinner("Reading the chart…"):
+            data = charts.chart_data_summary(df, spec)
+            text = ai.interpret_chart(API_KEY, spec["title"], data)
+        if text:
+            st.session_state.interpretations[cache_key] = text
+            st.rerun()
+        else:
+            st.caption("Couldn't interpret this chart right now — try again "
+                       "in a moment.")
+
+
+def assistant_chat(df_full: pd.DataFrame, df_view: pd.DataFrame,
+                   kpis: list[dict], specs: list[dict]) -> None:
+    """Sidebar chat panel. Hidden without an API key (chat is additive:
+    filters also have chips, elements have toggles and forms)."""
+    if not AI_ON:
+        return
+    with st.sidebar:
+        st.subheader("Assistant")
+        history = st.session_state.chat_history
+        if not history:
+            st.caption('Try: "bar chart of revenue by region" · "only show '
+                       '2026" · "which region grew fastest?" · "undo that"')
+        for msg in history[-12:]:
+            role = "user" if msg["role"] == "user" else "ai"
+            content = msg["content"].replace("\n", "<br>")
+            st.markdown(
+                f'<div class="chat-msg {role}">{content}</div>',
+                unsafe_allow_html=True,
+            )
+        with st.form("chat_form", clear_on_submit=True):
+            text = st.text_input("Message", key="chat_input_text",
+                                 label_visibility="collapsed",
+                                 placeholder="Add, filter, change or ask…")
+            sent = st.form_submit_button("Send", use_container_width=True)
+    if not (sent and text.strip()):
+        return
+
+    history.append({"role": "user", "content": text.strip()})
+    with st.spinner("Thinking…"):
+        turn = ai.assistant_turn(
+            API_KEY, text, current_types(df_full),
+            dashboard_config(kpis, specs),
+            st.session_state.filters, history[:-1],
+        )
+    reply = apply_chat_turn(df_full, df_view, turn)
+    history.append({"role": "assistant", "content": reply})
+    st.rerun()
+
+
 KPI_AGGS = {"sum": pd.Series.sum, "average": pd.Series.mean,
             "median": pd.Series.median, "min": pd.Series.min,
             "max": pd.Series.max}
 
 
 def add_scorecard_form(df: pd.DataFrame) -> None:
-    """Sidebar form: user builds one custom scorecard at a time."""
-    with st.sidebar.expander("➕ Add a scorecard"):
-        numeric_cols = [c for c in df.columns
-                        if pd.api.types.is_numeric_dtype(df[c])]
-        if not numeric_cols:
-            st.info("Scorecards need a numeric column — this data has none.")
-            return
-        col = st.selectbox("Column", numeric_cols, key="add_kpi_col")
-        agg = st.selectbox("Value", sorted(KPI_AGGS), key="add_kpi_agg")
-        label = st.text_input("Label (optional)", key="add_kpi_label",
-                              placeholder="e.g. Best order")
-        if st.button("Add to dashboard", use_container_width=True,
-                     key="add_kpi_btn"):
-            st.session_state.custom_kpi_count += 1
-            st.session_state.custom_kpis.append({
-                "id": f"kpi_custom_{st.session_state.custom_kpi_count}",
-                "column": col, "agg": agg,
-                "label": label.strip() or f"{agg.title()} {col}",
-            })
-            st.rerun()
+    """Inline form (inside the Edit dashboard expander): add one scorecard."""
+    st.markdown("**➕ Add a scorecard**")
+    numeric_cols = [c for c in df.columns
+                    if pd.api.types.is_numeric_dtype(df[c])]
+    if not numeric_cols:
+        st.info("Scorecards need a numeric column — this data has none.")
+        return
+    col = st.selectbox("Column", numeric_cols, key="add_kpi_col")
+    agg = st.selectbox("Value", sorted(KPI_AGGS), key="add_kpi_agg")
+    label = st.text_input("Label (optional)", key="add_kpi_label",
+                          placeholder="e.g. Best order")
+    if st.button("Add to dashboard", use_container_width=True,
+                 key="add_kpi_btn"):
+        st.session_state.custom_kpi_count += 1
+        st.session_state.custom_kpis.append({
+            "id": f"kpi_custom_{st.session_state.custom_kpi_count}",
+            "column": col, "agg": agg,
+            "label": label.strip() or f"{agg.title()} {col}",
+        })
+        st.rerun()
 
 
 def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
@@ -857,34 +1128,68 @@ def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
     return {
         "id": spec["id"], "label": spec["label"],
         "html": theme.kpi_card(spec["label"], value_str,
-                               f"{spec['agg']} of {spec['column']}",
-                               "flat", icon),
+                               "", "flat", icon),
     }
 
 
 def add_chart_form(df: pd.DataFrame) -> None:
-    """Sidebar form: user builds one custom chart at a time."""
-    with st.sidebar.expander("➕ Add a chart"):
-        kind = st.selectbox("Chart type", sorted(charts.VALID_CHART_TYPES))
-        x = st.selectbox("X axis", list(df.columns), key="add_x")
-        y = agg = None
-        if kind in ("line", "bar", "scatter"):
-            y = st.selectbox("Y axis", list(df.columns), key="add_y")
-        if kind in ("line", "bar"):
-            agg = st.selectbox("Aggregation", sorted(charts.VALID_AGGS))
-        if st.button("Add to dashboard", use_container_width=True):
-            st.session_state.custom_chart_count += 1
-            spec = {
-                "id": f"custom_{st.session_state.custom_chart_count}",
-                "type": kind, "x": x, "y": y, "agg": agg,
-                "title": f"{y} by {x}" if y else f"Distribution of {x}",
-            }
-            if charts.validate_spec(spec, df):
-                st.session_state.chart_specs.append(spec)
-                st.session_state.visible_charts.append(spec["id"])
-                st.rerun()
-            else:
-                st.error("That combination can't be charted — try other columns.")
+    """Inline form (inside the Edit dashboard expander): add one chart."""
+    st.markdown("**➕ Add a chart**")
+    kind = st.selectbox("Chart type", sorted(charts.VALID_CHART_TYPES))
+    x = st.selectbox("X axis", list(df.columns), key="add_x")
+    y = agg = None
+    if kind in ("line", "bar", "scatter"):
+        y = st.selectbox("Y axis", list(df.columns), key="add_y")
+    if kind in ("line", "bar"):
+        agg = st.selectbox("Aggregation", sorted(charts.VALID_AGGS))
+    if st.button("Add to dashboard", use_container_width=True):
+        st.session_state.custom_chart_count += 1
+        spec = {
+            "id": f"custom_{st.session_state.custom_chart_count}",
+            "type": kind, "x": x, "y": y, "agg": agg,
+            "title": f"{y} by {x}" if y else f"Distribution of {x}",
+        }
+        if charts.validate_spec(spec, df):
+            st.session_state.chart_specs.append(spec)
+            st.session_state.visible_charts.append(spec["id"])
+            st.rerun()
+        else:
+            st.error("That combination can't be charted — try other columns.")
+
+
+_FILTER_OP_LABELS = {
+    "is": "equals", "is not": "not_equals",
+    "is one of (comma-separated)": "in",
+    "is not one of (comma-separated)": "not_in",
+    "greater than": "greater_than", "less than": "less_than",
+}
+
+
+def add_filter_form(df_full: pd.DataFrame) -> None:
+    """Inline form: add a global filter by hand — the manual counterpart
+    of the chat's filter intent, so filtering never requires AI."""
+    st.markdown("**➕ Add a filter**")
+    col = st.selectbox("Column", list(df_full.columns), key="add_filter_col")
+    op_label = st.selectbox("Condition", list(_FILTER_OP_LABELS),
+                            key="add_filter_op")
+    raw = st.text_input("Value", key="add_filter_value",
+                        placeholder="e.g. 2026 or North")
+    if st.button("Apply filter", use_container_width=True,
+                 key="add_filter_btn"):
+        op = _FILTER_OP_LABELS[op_label]
+        value = ([v.strip() for v in raw.split(",") if v.strip()]
+                 if op in ("in", "not_in") else raw.strip())
+        spec = {"column": col, "op": op, "value": value}
+        if views.validate_filter(spec, df_full):
+            st.session_state.filters.append(spec)
+            st.rerun()
+        else:
+            st.error("Please enter a value for the filter.")
+    if st.session_state.filters:
+        if st.button(f"Clear all filters ({len(st.session_state.filters)})",
+                     use_container_width=True, key="clear_filters_btn"):
+            st.session_state.filters = []
+            st.rerun()
 
 
 def build_kpis(stats: dict) -> list[dict]:
@@ -896,28 +1201,21 @@ def build_kpis(stats: dict) -> list[dict]:
     cards = [{
         "id": "kpi_rows", "label": "Rows analyzed",
         "html": theme.kpi_card("Rows analyzed", f"{stats['row_count']:,}",
-                               f"{stats['column_count']} columns", "flat", "rows"),
+                               "", "flat", "rows"),
     }]
 
-    trend = stats.get("trend") or {}
     numeric = stats.get("numeric", {})
     if numeric:
         primary, s = next(iter(numeric.items()))
-        delta_text, direction = "", "flat"
-        if trend.get("metric") == primary:
-            pct = trend["second_half_vs_first_half_pct"]
-            direction = "up" if pct >= 0 else "down"
-            delta_text = f"{'+' if pct >= 0 else '−'}{abs(pct)}% vs earlier period"
         cards.append({
             "id": "kpi_total", "label": f"Total {primary}",
             "html": theme.kpi_card(f"Total {primary}", theme.compact(s["sum"]),
-                                   delta_text, direction, "sum"),
+                                   "", "flat", "sum"),
         })
         cards.append({
             "id": "kpi_avg", "label": f"Average {primary}",
             "html": theme.kpi_card(f"Average {primary}", theme.compact(s["mean"]),
-                                   f"range {theme.compact(s['min'])}–"
-                                   f"{theme.compact(s['max'])}", "flat", "avg"),
+                                   "", "flat", "avg"),
         })
 
     categories = stats.get("categories", {})
@@ -927,31 +1225,66 @@ def build_kpis(stats: dict) -> list[dict]:
         cards.append({
             "id": "kpi_top", "label": f"Top {col}",
             "html": theme.kpi_card(f"Top {col}", leader,
-                                   f"{share} of rows", "flat", "tag"),
+                                   "", "flat", "tag"),
         })
     return cards[:4]
 
 
 def step_dashboard() -> None:
-    df = st.session_state.df_final
+    df_full = st.session_state.df_final
     specs = st.session_state.chart_specs
+
+    # --- filtered view: everything below renders from df ---
+    active = [f for f in st.session_state.filters
+              if views.validate_filter(f, df_full)]
+    df = views.apply_filters(df_full, active) if active else df_full
 
     st.markdown(theme.stepper(3), unsafe_allow_html=True)
     st.markdown(
         theme.page_header("Step 3 of 3", "Your dashboard"),
         unsafe_allow_html=True,
     )
+
+    # --- filter chips (visible, individually removable — never hidden state)
+    if active:
+        chip_cols = st.columns([2.2] * len(active) + [10 - 2.2 * len(active)]
+                               if len(active) < 4 else [1] * len(active))
+        removed = None
+        for i, f in enumerate(active):
+            with chip_cols[min(i, len(chip_cols) - 1)]:
+                if st.button(f"✕ {views.filter_label(f)}", key=f"chip_{i}",
+                             use_container_width=True):
+                    removed = f
+        if removed is not None:
+            st.session_state.filters = [f for f in st.session_state.filters
+                                        if f != removed]
+            st.rerun()
+        st.caption(f"Filtered: {len(df):,} of {len(df_full):,} rows — "
+                   "all scorecards, charts and the summary reflect this view.")
+        if df.empty:
+            st.warning("No rows match the active filters. Remove a chip "
+                       "above or ask the assistant to clear filters.")
     st.write("")
 
+    # --- stats: stored ones normally; recomputed from the view when filtered
+    if active and not df.empty:
+        view_stats = profiling.compute_summary_stats(df, current_types(df_full))
+    elif active:
+        view_stats = {"row_count": 0, "column_count": len(df_full.columns)}
+    else:
+        view_stats = st.session_state.stats or {"row_count": len(df),
+                                                "column_count": len(df.columns)}
+
     # --- KPI card row (built-in + custom, only those toggled on) ---
-    kpis = build_kpis(st.session_state.stats or {"row_count": len(df),
-                                                 "column_count": len(df.columns)})
+    kpis = build_kpis(view_stats)
     kpis += [card for spec in st.session_state.custom_kpis
              if (card := build_custom_kpi(df, spec)) is not None]
     for kpi in kpis:
         key = f"toggle_{kpi['id']}"
         if key not in st.session_state:
-            st.session_state[key] = True  # all scorecards on by default
+            # Durable source of truth: hidden_kpis survives chat reruns,
+            # which drop un-instantiated widget keys.
+            st.session_state[key] = kpi["id"] not in st.session_state.hidden_kpis
     visible_kpis = [k for k in kpis if st.session_state[f"toggle_{k['id']}"]]
     for i in range(0, len(visible_kpis), 4):
         row = visible_kpis[i:i + 4]
@@ -960,24 +1293,41 @@ def step_dashboard() -> None:
                 st.markdown(kpi["html"], unsafe_allow_html=True)
 
     # --- "In plain language" summary card ---
-    st.markdown(
-        theme.summary_card(st.session_state.summary_text,
-                           st.session_state.summary_is_ai),
-        unsafe_allow_html=True,
-    )
-    if not st.session_state.summary_is_ai and AI_ON is False:
-        st.caption("Add a Groq API key to get a richer, AI-written summary.")
+    if active:
+        summary_text = (ai.fallback_summary(view_stats) if not df.empty
+                        else "No rows match the active filters.")
+        st.markdown(theme.summary_card(summary_text, False),
+                    unsafe_allow_html=True)
+        st.caption("Summary recomputed for the filtered view.")
+    else:
+        st.markdown(
+            theme.summary_card(st.session_state.summary_text,
+                               st.session_state.summary_is_ai),
+            unsafe_allow_html=True,
+        )
+        if not st.session_state.summary_is_ai and AI_ON is False:
+            st.caption("Add a Groq API key to get a richer, AI-written summary.")
 
     # --- Sidebar: edit dashboard ---
     # Same single-source-of-truth pattern for all toggles: the widget key is
     # seeded once and never combined with a changing `value=` default, which
     # would swallow clicks (the "click twice" bug).
-    with st.sidebar:
-        st.subheader("Edit dashboard")
+    assistant_chat(df_full, df, kpis, specs)
+
+    # Manual controls: collapsed when the assistant is available, expanded
+    # otherwise (then it's the primary interface). Everything the chat can
+    # change stays visible and reversible here — chat is additive, never
+    # the only path.
+    with st.sidebar, st.expander("🎛 Edit dashboard", expanded=not AI_ON):
         st.caption("Scorecards")
         for kpi in kpis:
-            st.checkbox(kpi["label"], key=f"toggle_{kpi['id']}")
+            shown = st.checkbox(kpi["label"], key=f"toggle_{kpi['id']}")
+            if shown and kpi["id"] in st.session_state.hidden_kpis:
+                st.session_state.hidden_kpis.remove(kpi["id"])
+            elif not shown and kpi["id"] not in st.session_state.hidden_kpis:
+                st.session_state.hidden_kpis.append(kpi["id"])
         add_scorecard_form(df)
+        st.divider()
         st.caption("Charts")
         for spec in specs:
             key = f"toggle_{spec['id']}"
@@ -989,8 +1339,13 @@ def step_dashboard() -> None:
             elif not shown and spec["id"] in st.session_state.visible_charts:
                 st.session_state.visible_charts.remove(spec["id"])
         add_chart_form(df)
+        st.divider()
+        st.caption("Filters")
+        add_filter_form(df_full)
 
     # --- Chart grid ---
+    if df.empty:
+        return  # filtered to nothing; warning already shown above
     visible = [s for s in specs if s["id"] in st.session_state.visible_charts]
     if not visible:
         st.warning(
@@ -1015,6 +1370,8 @@ def step_dashboard() -> None:
                     )
                 except Exception:
                     st.warning(f"Couldn't render “{spec['title']}” — skipped.")
+                    continue
+                render_interpretation(df, spec)
 
     with st.expander("View approved data"):
         st.dataframe(df, use_container_width=True)
