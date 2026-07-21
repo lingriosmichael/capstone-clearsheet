@@ -559,10 +559,6 @@ def trust_badges() -> str:
     return f'<div class="trust-row">{items}</div>'
 
 
-def sample_prompt() -> str:
-    return '<div class="sample-caption">Or try it instantly with sample data —</div>'
-
-
 def sample_demo_banner(sample_label: str) -> str:
     return (f'<div class="chart-interpret"><span class="summary-pill">Sample '
             f'data</span>You\'re exploring <strong>{sample_label}</strong> — '

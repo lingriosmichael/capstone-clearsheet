@@ -206,6 +206,14 @@ def _load_sample_into_session(sample: dict) -> bool:
     return True
 
 
+def render_sample_demo_banner() -> None:
+    if st.session_state.is_sample_demo:
+        st.markdown(
+            theme.sample_demo_banner(st.session_state.is_sample_demo),
+            unsafe_allow_html=True,
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Landing page (view == "landing", shown before anyone has entered the tool)
 # --------------------------------------------------------------------------- #
@@ -547,8 +555,8 @@ def step_upload() -> None:
 
     _, center, _ = st.columns([1, 2, 1])
 
-    if st.session_state.df_raw is None:
-        with center:
+    with center:
+        if st.session_state.df_raw is None:
             uploaded = st.file_uploader(
                 "Choose a file", type=["csv", "xlsx"], label_visibility="collapsed"
             )
@@ -559,23 +567,8 @@ def step_upload() -> None:
                     st.session_state._primary_upload_size = uploaded.size
 
         if st.session_state.df_raw is None:
-            st.markdown(theme.sample_prompt(), unsafe_allow_html=True)
-            cols = st.columns(len(config.SAMPLE_FILES))
-            for col, sample in zip(cols, config.SAMPLE_FILES):
-                with col:
-                    if st.button(
-                        sample["label"], use_container_width=True,
-                        key=f"sample_{sample['path']}",
-                    ):
-                        if _load_sample_into_session(sample):
-                            st.rerun()
-                    st.markdown(
-                        f'<div class="sample-desc">{sample["description"]}</div>',
-                        unsafe_allow_html=True,
-                    )
             return
 
-    with center:
         df = st.session_state.df_raw
         st.success(f"Loaded **{len(df):,} rows × {len(df.columns)} columns**.")
         st.dataframe(df.head(config.MAX_SHEET_PREVIEW), use_container_width=True)
@@ -790,11 +783,7 @@ def step_review() -> None:
         ),
         unsafe_allow_html=True,
     )
-    if st.session_state.is_sample_demo:
-        st.markdown(
-            theme.sample_demo_banner(st.session_state.is_sample_demo),
-            unsafe_allow_html=True,
-        )
+    render_sample_demo_banner()
 
     review = st.session_state.ai_review
     if review and review.get("overview"):
@@ -1349,11 +1338,7 @@ def step_dashboard() -> None:
         theme.page_header("Step 3 of 3", "Your dashboard"),
         unsafe_allow_html=True,
     )
-    if st.session_state.is_sample_demo:
-        st.markdown(
-            theme.sample_demo_banner(st.session_state.is_sample_demo),
-            unsafe_allow_html=True,
-        )
+    render_sample_demo_banner()
 
     # --- filter chips (visible, individually removable — never hidden state)
     if active:
