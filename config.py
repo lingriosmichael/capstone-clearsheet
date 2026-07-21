@@ -15,6 +15,27 @@ MAX_COMBINED_MB = 50     # combined size cap when merging a second table in
 SAMPLE_ROWS = 5          # rows sent to the LLM as a data sample
 MAX_SHEET_PREVIEW = 200  # rows shown in the upload preview
 
+# --- Sample data (landing quick-start) ----------------------------------------
+# order_accounts.csv is intentionally excluded: it's the join-key companion
+# file for the "Add another table" merge demo, not a standalone sample.
+SAMPLE_FILES = [
+    {
+        "path": "samples/sales_orders.xlsx",
+        "label": "Sales orders",
+        "description": "Revenue by region, segment, and repeat customers.",
+    },
+    {
+        "path": "samples/website_traffic.xlsx",
+        "label": "Website traffic",
+        "description": "Sessions, bounce rate, and device/country breakdowns.",
+    },
+    {
+        "path": "samples/marketing_campaigns.xlsx",
+        "label": "Marketing campaigns",
+        "description": "Spend, clicks, and conversions by channel.",
+    },
+]
+
 # --- Dashboard ---------------------------------------------------------------
 MAX_CANDIDATE_CHARTS = 10   # heuristic candidates generated
 DEFAULT_CHART_COUNT = 4     # charts shown by default (AI picks; fallback = first N)

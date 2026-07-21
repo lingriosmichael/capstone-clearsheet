@@ -10,6 +10,7 @@ import copy
 import json
 import hashlib
 import io
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -55,6 +56,7 @@ DEFAULTS = {
     "interpretations": {},   # cache: (chart id + filters) -> AI description
     "interp_hidden": [],     # cache keys the user closed (reopen is free)
     "hidden_kpis": [],       # scorecard ids hidden by toggle or chat (durable)
+    "is_sample_demo": None,  # label of the sample file in use, or None for a real upload
     # --- Merge Tables (optional detour off Upload) ---
     "show_merge": False,        # whether Upload is currently showing the merge panel
     "df_right": None,           # second uploaded DataFrame, pre-merge
@@ -99,24 +101,51 @@ def get_api_key() -> str | None:
 
 
 init_state()
+# Kept outside DEFAULTS/reset_app() on purpose: "Start over" mid-session should
+# land on a blank Upload step, not send a returning user back to the pitch.
+st.session_state.setdefault("view", "landing")  # "landing" | "app"
 API_KEY = get_api_key()
 AI_ON = ai.is_available(API_KEY)
 
 
 # --------------------------------------------------------------------------- #
-# Sidebar (persistent)
+# Sidebar (persistent once inside the tool; hidden on the landing view —
+# "Start over" and AI status are app-chrome with nothing to act on yet)
 # --------------------------------------------------------------------------- #
-with st.sidebar:
-    st.markdown(theme.sidebar_brand(), unsafe_allow_html=True)
-    st.markdown(theme.ai_status(AI_ON), unsafe_allow_html=True)
-    if st.button("↺ Start over", use_container_width=True):
-        reset_app()
-        st.rerun()
+if st.session_state.view == "app":
+    with st.sidebar:
+        st.markdown(theme.sidebar_brand(), unsafe_allow_html=True)
+        st.markdown(theme.ai_status(AI_ON), unsafe_allow_html=True)
+        if st.button("↺ Start over", use_container_width=True):
+            reset_app()
+            st.rerun()
+else:
+    st.markdown(theme.HIDE_SIDEBAR_CSS, unsafe_allow_html=True)
 
 
 # --------------------------------------------------------------------------- #
 # STEP 1 — Upload
 # --------------------------------------------------------------------------- #
+@st.cache_data
+def _load_sample_bytes(path_str: str) -> bytes:
+    return Path(path_str).read_bytes()
+
+
+class _SampleFile:
+    """Adapts an on-disk sample file to the UploadedFile-like interface
+    read_upload() expects (.name, .size, .getvalue()), so sample quick-start
+    flows through the exact same loading/validation path as a real upload.
+    """
+
+    def __init__(self, path: Path):
+        self._bytes = _load_sample_bytes(str(path))
+        self.name = path.name
+        self.size = len(self._bytes)
+
+    def getvalue(self) -> bytes:
+        return self._bytes
+
+
 def read_upload(uploaded, key_prefix: str = "primary") -> pd.DataFrame | None:
     """Read CSV/XLSX with friendly errors. Returns None on failure.
 
@@ -164,6 +193,67 @@ def read_upload(uploaded, key_prefix: str = "primary") -> pd.DataFrame | None:
         return None
     df.columns = [str(c) for c in df.columns]
     return df
+
+
+def _load_sample_into_session(sample: dict) -> bool:
+    sample_file = _SampleFile(Path(__file__).parent / sample["path"])
+    df = read_upload(sample_file)
+    if df is None:
+        return False
+    st.session_state.df_raw = df
+    st.session_state._primary_upload_size = sample_file.size
+    st.session_state.is_sample_demo = sample["label"]
+    return True
+
+
+def render_sample_demo_banner() -> None:
+    if st.session_state.is_sample_demo:
+        st.markdown(
+            theme.sample_demo_banner(st.session_state.is_sample_demo),
+            unsafe_allow_html=True,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Landing page (view == "landing", shown before anyone has entered the tool)
+# --------------------------------------------------------------------------- #
+def render_landing() -> None:
+    st.markdown(
+        f'<div class="landing-brand">{theme.sidebar_brand()}</div>',
+        unsafe_allow_html=True,
+    )
+
+    left, right = st.columns([3, 2], gap="large")
+    with left:
+        st.markdown(theme.landing_hero_text(AI_ON), unsafe_allow_html=True)
+    with right:
+        st.markdown(theme.example_dashboard_mock(), unsafe_allow_html=True)
+
+    st.markdown(theme.sample_headline(), unsafe_allow_html=True)
+    cols = st.columns(len(config.SAMPLE_FILES))
+    for col, sample in zip(cols, config.SAMPLE_FILES):
+        with col:
+            if st.button(
+                sample["label"], use_container_width=True, type="primary",
+                key=f"landing_sample_{sample['path']}",
+            ):
+                if _load_sample_into_session(sample):
+                    st.session_state.view = "app"
+                    st.rerun()
+            st.markdown(
+                f'<div class="sample-desc">{sample["description"]}</div>',
+                unsafe_allow_html=True,
+            )
+
+    st.markdown(theme.upload_own_prompt(), unsafe_allow_html=True)
+    _, mid, _ = st.columns([1, 1, 1])
+    with mid:
+        if st.button("Upload your own spreadsheet instead", use_container_width=True):
+            st.session_state.view = "app"
+            st.rerun()
+
+    st.markdown(theme.how_it_works(), unsafe_allow_html=True)
+    st.markdown(theme.trust_badges(), unsafe_allow_html=True)
 
 
 def build_schema_editor(profile: dict, ai_review: dict | None) -> pd.DataFrame:
@@ -458,24 +548,26 @@ def step_upload() -> None:
     st.markdown(
         theme.page_header(
             "Step 1 of 3", "Upload your data",
-            "Drop in a CSV or Excel file and we'll take it from there — "
-            "no formulas or pivot tables needed.",
+            "Drop in a CSV or Excel file and we'll take it from there.",
         ),
         unsafe_allow_html=True,
     )
+
     _, center, _ = st.columns([1, 2, 1])
+
     with center:
         if st.session_state.df_raw is None:
             uploaded = st.file_uploader(
                 "Choose a file", type=["csv", "xlsx"], label_visibility="collapsed"
             )
-            if uploaded is None:
-                return
-            df = read_upload(uploaded)
-            if df is None:
-                return
-            st.session_state.df_raw = df
-            st.session_state._primary_upload_size = uploaded.size
+            if uploaded is not None:
+                df = read_upload(uploaded)
+                if df is not None:
+                    st.session_state.df_raw = df
+                    st.session_state._primary_upload_size = uploaded.size
+
+        if st.session_state.df_raw is None:
+            return
 
         df = st.session_state.df_raw
         st.success(f"Loaded **{len(df):,} rows × {len(df.columns)} columns**.")
@@ -673,6 +765,7 @@ def step_merge_panel() -> None:
             if st.button("Confirm merge and continue →", type="primary",
                          use_container_width=True):
                 st.session_state.df_raw = st.session_state.merge_preview_df
+                st.session_state.is_sample_demo = None
                 _clear_merge_state()
                 st.rerun()
 
@@ -690,6 +783,7 @@ def step_review() -> None:
         ),
         unsafe_allow_html=True,
     )
+    render_sample_demo_banner()
 
     review = st.session_state.ai_review
     if review and review.get("overview"):
@@ -1244,6 +1338,7 @@ def step_dashboard() -> None:
         theme.page_header("Step 3 of 3", "Your dashboard"),
         unsafe_allow_html=True,
     )
+    render_sample_demo_banner()
 
     # --- filter chips (visible, individually removable — never hidden state)
     if active:
@@ -1380,7 +1475,9 @@ def step_dashboard() -> None:
 # --------------------------------------------------------------------------- #
 # Router
 # --------------------------------------------------------------------------- #
-if st.session_state.step == 1:
+if st.session_state.view == "landing":
+    render_landing()
+elif st.session_state.step == 1:
     step_upload()
 elif st.session_state.step == 2:
     step_review()

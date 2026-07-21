@@ -235,6 +235,128 @@ section[data-testid="stSidebar"] .element-container {{
 .side-status .dot.on  {{ background: {PALETTE["green_text"]}; }}
 .side-status .dot.off {{ background: {PALETTE["amber"]}; }}
 
+/* Landing page hero (left column, next to the mock preview) --------------- */
+.landing-brand {{ margin-bottom: 30px; }}
+.landing-hero {{
+    text-align: left; padding-top: 18px;
+}}
+.hero-eyebrow {{
+    font-size: 11.5px; font-weight: 600; letter-spacing: 0.14em;
+    text-transform: uppercase; color: {PALETTE["green_deep"]};
+    margin-bottom: 8px;
+}}
+h1.landing-hero-title {{
+    font-family: 'Fraunces', Georgia, serif !important;
+    font-size: 36px !important; font-weight: 600 !important;
+    line-height: 1.18 !important;
+    color: {PALETTE["ink"]} !important;
+    margin: 0 !important; padding: 0 !important;
+}}
+.landing-hero-sub {{
+    font-size: 15px; line-height: 1.6; color: {PALETTE["muted"]};
+    margin: 14px 0 0 0; max-width: 460px;
+}}
+
+/* Example-dashboard mock (right column of the hero) ------------------------ */
+.mock-card {{
+    background: {PALETTE["card"]};
+    border: 1px solid {PALETTE["border"]};
+    border-radius: 16px;
+    padding: 18px 20px;
+    margin-top: 18px;
+}}
+.mock-chrome {{ display: flex; gap: 6px; margin-bottom: 16px; }}
+.mock-chrome span {{
+    width: 8px; height: 8px; border-radius: 999px; background: {PALETTE["border"]};
+}}
+.mock-kpis {{ display: flex; gap: 22px; margin-bottom: 16px; }}
+.mock-kpi-value {{
+    font-family: 'Fraunces', Georgia, serif;
+    font-size: 22px; font-weight: 600; color: {PALETTE["ink"]};
+}}
+.mock-kpi-label {{ font-size: 11px; color: {PALETTE["muted"]}; margin-top: 2px; }}
+.mock-chart {{
+    display: flex; align-items: flex-end; gap: 8px; height: 84px; margin-bottom: 12px;
+}}
+.mock-bar {{
+    flex: 1; border-radius: 4px 4px 0 0;
+    background: linear-gradient(180deg, {PALETTE["green_mid"]}, {PALETTE["green_deep"]});
+}}
+.mock-bar.alt {{ background: {PALETTE["amber"]}; opacity: 0.85; }}
+.mock-caption {{
+    font-size: 11px; color: {PALETTE["muted"]}; text-align: center; font-style: italic;
+}}
+
+/* Sample section headline (the dominant, primary action) ------------------- */
+.sample-headline {{ text-align: center; margin: 36px 0 18px 0; }}
+h2.sample-headline-title {{
+    font-family: 'Fraunces', Georgia, serif !important;
+    font-size: 24px !important; font-weight: 600 !important;
+    color: {PALETTE["ink"]} !important; margin: 0 !important;
+}}
+.sample-headline-sub {{
+    font-size: 13.5px; color: {PALETTE["muted"]}; margin-top: 4px;
+}}
+
+/* How it works (3-step explainer) ------------------------------------------ */
+.hiw-row {{
+    display: flex; gap: 14px; flex-wrap: wrap;
+    margin: 0 0 22px 0;
+}}
+.hiw-card {{
+    flex: 1 1 200px;
+    background: {PALETTE["card"]};
+    border: 1px solid {PALETTE["border"]};
+    border-radius: 14px;
+    padding: 16px 18px;
+}}
+.hiw-num {{
+    width: 26px; height: 26px; border-radius: 999px;
+    background: {PALETTE["green_deep"]}; color: #FFFFFF;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12.5px; font-weight: 600; margin-bottom: 10px;
+}}
+.hiw-title {{
+    font-family: 'Fraunces', Georgia, serif;
+    font-size: 16.5px; font-weight: 600; margin-bottom: 4px;
+}}
+.hiw-body {{
+    font-size: 13px; line-height: 1.5; color: {PALETTE["muted"]};
+}}
+
+/* Trust row ------------------------------------------------------------------ */
+.trust-row {{
+    display: flex; gap: 14px; flex-wrap: wrap;
+    margin: 0 0 24px 0;
+}}
+.trust-item {{
+    flex: 1 1 200px; display: flex; gap: 10px;
+    background: {PALETTE["green_soft"]};
+    border-radius: 12px; padding: 12px 14px;
+}}
+.trust-mark {{
+    width: 20px; height: 20px; border-radius: 999px; flex: 0 0 20px;
+    background: {PALETTE["green_deep"]}; color: #FFFFFF;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700;
+}}
+.trust-title {{
+    font-size: 13px; font-weight: 600; color: {PALETTE["ink"]};
+}}
+.trust-body {{
+    font-size: 12px; line-height: 1.45; color: {PALETTE["muted"]}; margin-top: 2px;
+}}
+
+/* Sample-data quick start ---------------------------------------------------- */
+.sample-caption {{
+    text-align: center; font-size: 13px; color: {PALETTE["muted"]};
+    margin: 22px 0 8px 0;
+}}
+.sample-desc {{
+    text-align: center; font-size: 12px; line-height: 1.4;
+    color: {PALETTE["muted"]}; margin: 6px 4px 0 4px;
+}}
+
 /* Assistant chat ---------------------------------------------------------- */
 .chat-msg {{
     font-size: 13px; line-height: 1.5;
@@ -258,6 +380,14 @@ section[data-testid="stSidebar"] .element-container {{
     border-radius: 10px; padding: 9px 12px; margin: 2px 4px 10px 4px;
 }}
 .chart-interpret .summary-pill {{ margin-right: 6px; }}
+</style>
+"""
+
+# Injected only on the landing view — the sidebar (Start over / AI status)
+# has nothing to act on before someone has entered the tool.
+HIDE_SIDEBAR_CSS = """
+<style>
+section[data-testid="stSidebar"] { display: none; }
 </style>
 """
 
@@ -332,6 +462,108 @@ def page_header(eyebrow: str, title: str, subtitle: str = "") -> str:
     sub = f'<div class="page-sub">{subtitle}</div>' if subtitle else ""
     return (f'<div class="page-eyebrow">{eyebrow}</div>'
             f'<h1 class="page-title">{title}</h1>{sub}')
+
+
+def landing_hero_text(ai_on: bool = True) -> str:
+    explain = (
+        "and it's explained in plain English — the AI narrates, it never invents one."
+        if ai_on else
+        "no AI required to see it — turn one on anytime for a plain-English narration."
+    )
+    return f"""
+<div class="landing-hero">
+  <div class="hero-eyebrow">Spreadsheet in, insight out</div>
+  <h1 class="landing-hero-title">Turn any spreadsheet into a dashboard your team actually understands.</h1>
+  <div class="landing-hero-sub">No formulas, no pivot tables, no data team.
+  Every number is computed straight from your data, {explain}</div>
+</div>"""
+
+
+def example_dashboard_mock() -> str:
+    bar_heights = [55, 85, 40, 95, 62, 78]
+    bars = "".join(
+        f'<div class="mock-bar{" alt" if i % 2 else ""}" style="height:{h}%"></div>'
+        for i, h in enumerate(bar_heights)
+    )
+    return f"""
+<div class="mock-card">
+  <div class="mock-chrome"><span></span><span></span><span></span></div>
+  <div class="mock-kpis">
+    <div>
+      <div class="mock-kpi-value">1.2M</div>
+      <div class="mock-kpi-label">Total sessions</div>
+    </div>
+    <div>
+      <div class="mock-kpi-value">+18%</div>
+      <div class="mock-kpi-label">vs last period</div>
+    </div>
+  </div>
+  <div class="mock-chart">{bars}</div>
+  <div class="mock-caption">Example dashboard — yours reflects your data.</div>
+</div>"""
+
+
+def sample_headline() -> str:
+    return """
+<div class="sample-headline">
+  <h2 class="sample-headline-title">See a live dashboard in 10 seconds</h2>
+  <div class="sample-headline-sub">Pick a sample below — no file needed, no signup.</div>
+</div>"""
+
+
+def upload_own_prompt() -> str:
+    return '<div class="sample-caption">Have your own spreadsheet?</div>'
+
+
+HOW_IT_WORKS_STEPS = [
+    ("1", "Upload", "Drop in a CSV or Excel file. No account, no setup."),
+    ("2", "Review", "Approve or reject each cleaning suggestion we find. "
+                     "Nothing changes without your OK."),
+    ("3", "Dashboard", "Get KPIs, charts, and a plain-language summary — "
+                        "in your language, not analyst-speak."),
+]
+
+
+def how_it_works() -> str:
+    cards = "".join(
+        f"""<div class="hiw-card">
+  <div class="hiw-num">{num}</div>
+  <div class="hiw-title">{title}</div>
+  <div class="hiw-body">{body}</div>
+</div>""" for num, title, body in HOW_IT_WORKS_STEPS
+    )
+    return f'<div class="hiw-row">{cards}</div>'
+
+
+TRUST_POINTS = [
+    ("Numbers you can verify", "Every stat is computed by pandas. The AI only "
+     "narrates it in plain English — it never invents a figure."),
+    ("Works with or without AI", "No AI key configured? ClearSheet still "
+     "profiles, cleans, and charts your data — just without the narration."),
+    ("Nothing leaves this session", "Your file stays in memory for this "
+     "session only. If AI is on, only column names and a small sample are "
+     "shared — never your full dataset."),
+]
+
+
+def trust_badges() -> str:
+    items = "".join(
+        f"""<div class="trust-item">
+  <div class="trust-mark">✓</div>
+  <div>
+    <div class="trust-title">{title}</div>
+    <div class="trust-body">{body}</div>
+  </div>
+</div>""" for title, body in TRUST_POINTS
+    )
+    return f'<div class="trust-row">{items}</div>'
+
+
+def sample_demo_banner(sample_label: str) -> str:
+    return (f'<div class="chart-interpret"><span class="summary-pill">Sample '
+            f'data</span>You\'re exploring <strong>{sample_label}</strong> — '
+            f'see how ClearSheet catches data issues and builds your '
+            f'dashboard automatically.</div>')
 
 
 def sidebar_brand() -> str:
