@@ -39,6 +39,76 @@ def _client(api_key: str):
     return Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS)
 
 
+# --------------------------------------------------------------------------- #
+# Rate-limit telemetry
+#
+# Groq returns the daily request budget and its reset countdown in response
+# headers. We snapshot the most recent one here and expose it to app.py, which
+# renders the sidebar capacity bar. This module never imports Streamlit, so the
+# data crosses the boundary as a plain dict + a drainable token counter rather
+# than by writing session state directly.
+# --------------------------------------------------------------------------- #
+_LAST_QUOTA: dict | None = None   # snapshot from the most recent Groq response
+_PENDING_TOKENS = 0               # tokens billed since the last drain (see app.py)
+
+
+def last_quota() -> dict | None:
+    """Rate-limit snapshot from the most recent Groq call, or None if no call
+    has happened yet this process. Org-scoped and point-in-time."""
+    return _LAST_QUOTA
+
+
+def drain_pending_tokens() -> int:
+    """Tokens billed since the last drain; resets to 0. app.py calls this once
+    per rerun to accumulate a session estimate, so each call is counted once."""
+    global _PENDING_TOKENS
+    n, _PENDING_TOKENS = _PENDING_TOKENS, 0
+    return n
+
+
+_RESET_RE = re.compile(
+    r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?"
+    r"(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?"
+)
+
+
+def _parse_reset(value: str | None) -> float | None:
+    """Groq reset headers look like '2m59.56s', '7.66s', '1h3m', '500ms'.
+    Return seconds, or None if unparseable."""
+    if not value:
+        return None
+    m = _RESET_RE.fullmatch(value.strip())
+    if not m or not any(m.groups()):
+        return None
+    h, mi, s, ms = (float(g) if g else 0.0 for g in m.groups())
+    return h * 3600 + mi * 60 + s + ms / 1000
+
+
+def _to_int(value: str | None) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _capture_quota(headers, completion) -> None:
+    """Read rate-limit headers + token usage into the snapshot. Never raises:
+    telemetry must not break an otherwise-working AI call."""
+    global _LAST_QUOTA, _PENDING_TOKENS
+    try:
+        used = getattr(getattr(completion, "usage", None), "total_tokens", None)
+        if used:
+            _PENDING_TOKENS += used
+        _LAST_QUOTA = {
+            "req_limit":     _to_int(headers.get("x-ratelimit-limit-requests")),
+            "req_remaining": _to_int(headers.get("x-ratelimit-remaining-requests")),
+            "req_reset_s":   _parse_reset(headers.get("x-ratelimit-reset-requests")),
+        }
+    except Exception as e:
+        print(f"[AI DEBUG] quota capture failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
+
+
 def _chat(api_key: str, system: str, user: str,
           json_mode: bool = False) -> str | None:
     """One chat completion; returns raw text or None on any failure.
@@ -58,16 +128,21 @@ def _chat(api_key: str, system: str, user: str,
                 {"role": "user", "content": user},
             ],
         )
+        create = client.chat.completions.with_raw_response.create
         if json_mode:
             try:
-                resp = client.chat.completions.create(
+                raw = create(
                     response_format={"type": "json_object"}, **kwargs)
-                return resp.choices[0].message.content
+                completion = raw.parse()
+                _capture_quota(raw.headers, completion)
+                return completion.choices[0].message.content
             except Exception as e:
                 print(f"[AI DEBUG] json-mode call failed: "
                       f"{type(e).__name__}: {e}", file=sys.stderr)
-        resp = client.chat.completions.create(**kwargs)
-        return resp.choices[0].message.content
+        raw = create(**kwargs)
+        completion = raw.parse()
+        _capture_quota(raw.headers, completion)
+        return completion.choices[0].message.content
     except Exception as e:
         print(f"[AI DEBUG] chat call failed: {type(e).__name__}: {e}",
               file=sys.stderr)

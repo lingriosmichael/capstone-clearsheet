@@ -9,6 +9,9 @@ GROQ_MODEL = "llama-3.3-70b-versatile"  # change here when Groq rotates models
 GROQ_TIMEOUT_SECONDS = 30
 GROQ_MAX_RETRIES = 1  # retries after a failed/unparseable response
 
+# Requests-remaining share below which the sidebar capacity bar warns (amber).
+CAPACITY_LOW_PCT = 0.20
+
 # --- File handling -----------------------------------------------------------
 MAX_FILE_MB = 50
 MAX_COMBINED_MB = 50     # combined size cap when merging a second table in

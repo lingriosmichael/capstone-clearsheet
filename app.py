@@ -32,6 +32,7 @@ st.markdown(theme.GLOBAL_CSS, unsafe_allow_html=True)
 # --------------------------------------------------------------------------- #
 DEFAULTS = {
     "step": 1,            # 1=Upload, 2=Review, 3=Dashboard
+    "session_tokens": 0,  # running estimate of Groq tokens used this session
     "df_raw": None,       # DataFrame as uploaded
     "df_cleaned": None,   # df_raw after approved cleaning fixes, before schema
     "df_final": None,     # DataFrame after approved schema
@@ -116,6 +117,20 @@ if st.session_state.view == "app":
     with st.sidebar:
         st.markdown(theme.sidebar_brand(), unsafe_allow_html=True)
         st.markdown(theme.ai_status(AI_ON), unsafe_allow_html=True)
+        if AI_ON:
+            # Fold in tokens billed since the last rerun, then render the bar
+            # from the latest header snapshot. Both reflect the previous
+            # interaction and catch up on the next rerun (a snapshot, not a
+            # live ticker).
+            st.session_state.session_tokens += ai.drain_pending_tokens()
+            st.markdown(
+                theme.ai_capacity(
+                    ai.last_quota(),
+                    st.session_state.session_tokens,
+                    low_pct=config.CAPACITY_LOW_PCT,
+                ),
+                unsafe_allow_html=True,
+            )
         if st.button("↺ Start over", use_container_width=True):
             reset_app()
             st.rerun()
