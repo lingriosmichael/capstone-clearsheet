@@ -408,7 +408,7 @@ def fallback_summary(stats: dict) -> str:
 
 ASSISTANT_INTENTS_LIVE = ("create", "modify", "remove", "filter", "undo",
                           "reset", "answer_question", "clarify", "refuse")
-_KPI_AGG_NAMES = ["sum", "average", "median", "min", "max"]
+_KPI_AGG_NAMES = ["count", "sum", "average", "median", "min", "max"]
 _FILTER_OPS = ["equals", "not_equals", "in", "not_in",
                "greater_than", "less_than"]
 _QUERY_AGGS = ["sum", "average", "median", "min", "max", "count"]
@@ -632,18 +632,14 @@ def assistant_turn(
             spec["agg"] = agg
             if agg not in _KPI_AGG_NAMES:
                 return {"intent": "refuse", "spec": None,
-                        "message": ("I can build scorecards with sum, average, "
-                                    "median, min or max — try e.g. "
+                        "message": ("I can build scorecards with count, sum, "
+                                    "average, median, min or max — try e.g. "
                                     "'scorecard for total conversions'.")}
-            if spec["column"] in ids:
-                return {"intent": "refuse", "spec": None,
-                        "message": (f"'{spec['column']}' looks like a row "
-                                    "identifier, so totalling or averaging it "
-                                    "wouldn't mean anything. I can count records "
-                                    "instead — try a chart counting rows by a "
-                                    "category.")}
+            # An identifier can only be counted, never summed/averaged.
+            if spec["column"] in ids and agg != "count":
+                agg = "count"
             clean = {"kind": "scorecard", "column": spec["column"],
-                     "agg": spec["agg"],
+                     "agg": agg,
                      "label": str(spec.get("label") or "")[:60]}
             return {"intent": "create", "spec": clean,
                     "message": chat_message or "Added it to your dashboard."}
