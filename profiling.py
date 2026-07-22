@@ -981,6 +981,8 @@ def detect_range_violations(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
     for col in df.select_dtypes(include=[np.number]).columns:
+        if is_identifier_column(df[col]):
+            continue  # range rules (e.g. non-negative) don't apply to IDs
         s = df[col].dropna()
         if s.empty:
             continue
