@@ -771,6 +771,33 @@ def detect_missing_numeric(df: pd.DataFrame) -> list[dict]:
         if s.empty:
             continue
         pct = round(100 * missing / len(df), 1)
+        if is_identifier_column(df[col]):
+            # A missing identifier is a real data-integrity signal worth
+            # flagging, but filling it with a mean/median is meaningless — an
+            # invented ID is worse than a blank one. Offer only drop / leave.
+            candidates.append(
+                {
+                    "id": f"missing_numeric::{col}",
+                    "kind": "missing_numeric",
+                    "column": str(col),
+                    "description": (
+                        f"Column '{col}' looks like an identifier and is "
+                        f"missing {missing} value(s) ({pct}%)."
+                    ),
+                    "issue_note": f"missing {pct}% of its values",
+                    "affected_count": missing,
+                    "affected_pct": pct,
+                    "detail": {"missing_count": missing, "is_identifier": True},
+                    "allowed_actions": ["drop_rows", LEAVE_AS_IS],
+                    "default_action": LEAVE_AS_IS,
+                    "action": LEAVE_AS_IS,
+                    "reason": (
+                        "This is an identifier, so a computed fill value would be "
+                        "invented data. Drop the affected rows or leave them as-is."
+                    ),
+                }
+            )
+            continue
         mean_val = round(float(s.mean()), 2)
         median_val = round(float(s.median()), 2)
         candidates.append(
@@ -811,6 +838,8 @@ def detect_outliers(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
     for col in df.select_dtypes(include=[np.number]).columns:
+        if is_identifier_column(df[col]):
+            continue  # an "outlier" ID is meaningless — IDs aren't measured
         s = df[col].dropna()
         if len(s) < 10:
             continue

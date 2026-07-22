@@ -495,13 +495,17 @@ def assistant_turn(
     dashboard: list[dict],
     filters: list[dict] | None = None,
     history: list[dict] | None = None,
+    identifiers: set[str] | None = None,
 ) -> dict:
     """One chat turn. Always returns a safe dict, never raises.
 
     Specs are pre-checked here (columns, ids, whitelisted values); app.py
     re-validates charts/filters/queries against the real DataFrame before
-    anything reaches the dashboard.
+    anything reaches the dashboard. `identifiers` names columns that are row
+    identifiers — summing or averaging them is meaningless, so those requests
+    are coerced to a count (or refused for scorecards).
     """
+    ids = identifiers or set()
     fallback = {
         "intent": "refuse", "spec": None,
         "message": ("Sorry — I couldn't process that just now. Please try "
@@ -577,9 +581,13 @@ def assistant_turn(
     if intent == "answer_question":
         if not isinstance(spec, dict) or spec.get("agg") not in _QUERY_AGGS:
             return fallback
+        q_agg = spec["agg"]
         metric = spec.get("metric")
-        if spec["agg"] != "count" and metric not in types:
+        if q_agg != "count" and metric not in types:
             return _columns_refusal(metric, types)
+        # Totalling or averaging an identifier is meaningless — count instead.
+        if metric in ids and q_agg in ("sum", "mean", "average"):
+            q_agg, metric = "count", None
         group_by = spec.get("group_by")
         if group_by is not None and group_by not in types:
             return _columns_refusal(group_by, types)
@@ -589,7 +597,7 @@ def assistant_turn(
             if cf is None:
                 return fallback
             q_filters.append(cf)
-        clean = {"agg": spec["agg"], "metric": metric, "group_by": group_by,
+        clean = {"agg": q_agg, "metric": metric, "group_by": group_by,
                  "filters": q_filters, "sort": spec.get("sort") or "desc",
                  "top_n": spec.get("top_n") or 5}
         return {"intent": "answer_question", "spec": clean,
@@ -609,6 +617,11 @@ def assistant_turn(
                 return _columns_refusal(clean["x"], types)
             if clean["y"] is not None and clean["y"] not in types:
                 return _columns_refusal(clean["y"], types)
+            # Never sum/average an identifier — count rows in each group instead.
+            if clean["y"] in ids and clean["agg"] in ("sum", "mean"):
+                clean["y"] = None
+                clean["agg"] = "count"
+                clean["title"] = f"Count by {clean['x']}"
             return {"intent": "create", "spec": clean,
                     "message": chat_message or "Added it to your dashboard."}
         if kind == "scorecard":
@@ -622,6 +635,13 @@ def assistant_turn(
                         "message": ("I can build scorecards with sum, average, "
                                     "median, min or max — try e.g. "
                                     "'scorecard for total conversions'.")}
+            if spec["column"] in ids:
+                return {"intent": "refuse", "spec": None,
+                        "message": (f"'{spec['column']}' looks like a row "
+                                    "identifier, so totalling or averaging it "
+                                    "wouldn't mean anything. I can count records "
+                                    "instead — try a chart counting rows by a "
+                                    "category.")}
             clean = {"kind": "scorecard", "column": spec["column"],
                      "agg": spec["agg"],
                      "label": str(spec.get("label") or "")[:60]}

@@ -1177,6 +1177,7 @@ def assistant_chat(df_full: pd.DataFrame, df_view: pd.DataFrame,
             API_KEY, text, current_types(df_full),
             dashboard_config(kpis, specs),
             st.session_state.filters, history[:-1],
+            identifiers=profiling.identifier_columns(df_full),
         )
     reply = apply_chat_turn(df_full, df_view, turn)
     history.append({"role": "assistant", "content": reply})
@@ -1191,8 +1192,9 @@ KPI_AGGS = {"sum": pd.Series.sum, "average": pd.Series.mean,
 def add_scorecard_form(df: pd.DataFrame) -> None:
     """Inline form (inside the Edit dashboard expander): add one scorecard."""
     st.markdown("**➕ Add a scorecard**")
+    ids = profiling.identifier_columns(df)
     numeric_cols = [c for c in df.columns
-                    if pd.api.types.is_numeric_dtype(df[c])]
+                    if pd.api.types.is_numeric_dtype(df[c]) and c not in ids]
     if not numeric_cols:
         st.info("Scorecards need a numeric column — this data has none.")
         return
@@ -1215,6 +1217,18 @@ def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
     """Render a user-added scorecard spec; pandas computes the value."""
     if spec["column"] not in df.columns:
         return None
+    # Backstop: a stale spec may still point an additive aggregate at an
+    # identifier. Summing/averaging an ID is meaningless, so fall back to a
+    # non-null row count instead of a misleading number.
+    if (spec["agg"] in ("sum", "average", "median")
+            and profiling.is_identifier_column(df[spec["column"]])):
+        value = float(df[spec["column"]].notna().sum())
+        value_str = theme.compact(value)
+        return {
+            "id": spec["id"], "label": spec["label"],
+            "html": theme.kpi_card(spec["label"], value_str,
+                                   "count of records", "flat", "rows"),
+        }
     series = pd.to_numeric(df[spec["column"]], errors="coerce")
     value = KPI_AGGS[spec["agg"]](series)
     value_str = "—" if pd.isna(value) else theme.compact(float(value))
@@ -1229,11 +1243,15 @@ def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
 def add_chart_form(df: pd.DataFrame) -> None:
     """Inline form (inside the Edit dashboard expander): add one chart."""
     st.markdown("**➕ Add a chart**")
+    ids = profiling.identifier_columns(df)
     kind = st.selectbox("Chart type", sorted(charts.VALID_CHART_TYPES))
     x = st.selectbox("X axis", list(df.columns), key="add_x")
     y = agg = None
     if kind in ("line", "bar", "scatter"):
-        y = st.selectbox("Y axis", list(df.columns), key="add_y")
+        # Identifiers aren't measurable quantities, so keep them out of the
+        # y-axis (the summed/plotted value).
+        y_choices = [c for c in df.columns if c not in ids]
+        y = st.selectbox("Y axis", y_choices, key="add_y")
     if kind in ("line", "bar"):
         agg = st.selectbox("Aggregation", sorted(charts.VALID_AGGS))
     if st.button("Add to dashboard", use_container_width=True):

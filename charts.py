@@ -16,7 +16,7 @@ import plotly.graph_objects as go
 import plotly.io as pio
 
 from config import MAX_BAR_CATEGORIES, MAX_CANDIDATE_CHARTS
-from profiling import identifier_columns
+from profiling import identifier_columns, is_identifier_column
 from theme import PALETTE
 
 VALID_CHART_TYPES = {"line", "bar", "scatter", "histogram"}
@@ -126,6 +126,32 @@ def spec_subtitle(spec: dict) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Enforcement gate — every rendered/interpreted spec passes through here
+# --------------------------------------------------------------------------- #
+def coerce_identifier_measure(spec: dict, df: pd.DataFrame) -> dict:
+    """Guard against summing or averaging a row identifier, wherever the spec
+    came from — the auto heuristic, the manual "Add a chart" form, or the chat
+    assistant. If a bar tries to sum/average an ID column, rewrite it to a plain
+    row count (the only meaningful aggregate for an identifier). Any other spec
+    is returned unchanged.
+
+    Centralising it here means no individual caller has to remember the check:
+    build_figure and chart_data_summary both run every spec through it.
+    """
+    if not isinstance(spec, dict) or spec.get("type") != "bar":
+        return spec
+    y, agg = spec.get("y"), spec.get("agg")
+    if agg in ("sum", "mean") and y in df.columns and is_identifier_column(df[y]):
+        fixed = dict(spec)
+        fixed["y"] = None
+        fixed["agg"] = "count"
+        if spec.get("x"):
+            fixed["title"] = f"Count by {spec['x']}"
+        return fixed
+    return spec
+
+
+# --------------------------------------------------------------------------- #
 # Validation (the gate every spec passes before rendering)
 # --------------------------------------------------------------------------- #
 def validate_spec(spec: dict, df: pd.DataFrame) -> bool:
@@ -154,6 +180,7 @@ def validate_spec(spec: dict, df: pd.DataFrame) -> bool:
 def build_figure(df: pd.DataFrame, spec: dict):
     """Render a validated spec into a themed Plotly figure (title lives in
     the surrounding card, not in the figure)."""
+    spec = coerce_identifier_measure(spec, df)
     kind, x, y, agg = spec["type"], spec.get("x"), spec.get("y"), spec.get("agg")
 
     if kind == "line":
@@ -234,6 +261,7 @@ def chart_data_summary(df: pd.DataFrame, spec: dict) -> dict | None:
     """
     if not validate_spec(spec, df):
         return None
+    spec = coerce_identifier_measure(spec, df)
     kind, x, y, agg = spec["type"], spec.get("x"), spec.get("y"), spec.get("agg")
 
     if kind == "line":
