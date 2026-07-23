@@ -44,6 +44,12 @@ CURRENCY_RE = re.compile(r"^\s*[\$€£]?\s*-?[\d.,]+\s*[\$€£]?\s*$")
 CATEGORY_UNIQUE_LIMIT = 25  # object cols with <= this many uniques are categories
 SEMANTIC_STOPWORDS = frozenset({"and", "of", "the"})
 
+# A numeric column that is integer-valued and (near-)unique per row is a row
+# identifier (PassengerId, user_id, order_no), not a measurable quantity. Such
+# columns must never be summed or averaged — only counted.
+ID_UNIQUE_RATIO = 0.95  # share of non-null values that must be distinct
+ID_MIN_ROWS = 20        # below this, too few rows to judge uniqueness reliably
+
 
 # --------------------------------------------------------------------------- #
 # Type inference
@@ -57,6 +63,9 @@ def infer_column_type(series: pd.Series) -> tuple[str, str]:
     if pd.api.types.is_bool_dtype(series):
         return "boolean", ""
     if pd.api.types.is_numeric_dtype(series):
+        if is_identifier_column(series):
+            return "number", ("Looks like a row identifier (unique per row); "
+                              "it will be counted, not summed.")
         return "number", ""
     if pd.api.types.is_datetime64_any_dtype(series):
         return "date", ""
@@ -90,6 +99,47 @@ def infer_column_type(series: pd.Series) -> tuple[str, str]:
     if s.nunique() <= CATEGORY_UNIQUE_LIMIT:
         return "category", ""
     return "text", ""
+
+
+def _is_integral(series: pd.Series) -> bool:
+    """True for integer columns, or float columns whose non-null values are all
+    whole numbers (an ID loaded as float because some cells were missing).
+    Booleans are excluded."""
+    s = series.dropna()
+    if s.empty or pd.api.types.is_bool_dtype(s):
+        return False
+    if pd.api.types.is_integer_dtype(s):
+        return True
+    if pd.api.types.is_float_dtype(s):
+        return bool(np.isfinite(s).all() and (s % 1 == 0).all())
+    return False
+
+
+def is_identifier_column(series: pd.Series) -> bool:
+    """Heuristic: an integer-valued column that is (near-)unique per row is a
+    row identifier (e.g. PassengerId, user_id), not a measurable quantity.
+
+    Deliberately keyed on uniqueness rather than column names, so it won't
+    misclassify legitimate integer measures — counts, ratings, years, prices —
+    which repeat across rows and therefore fail the uniqueness test. The
+    trade-off is that a genuinely near-unique integer measure (rare) would be
+    treated as an identifier; such a column is summed to something meaningless
+    anyway, so a count is the safer default.
+    """
+    s = series.dropna()
+    n = len(s)
+    if n < ID_MIN_ROWS or not _is_integral(s):
+        return False
+    return s.nunique() / n >= ID_UNIQUE_RATIO
+
+
+def identifier_columns(
+    df: pd.DataFrame, candidates: list[str] | None = None
+) -> set[str]:
+    """Names among `candidates` (default: every column) that look like row
+    identifiers. Used to keep IDs out of the measures that get summed."""
+    cols = list(df.columns) if candidates is None else candidates
+    return {c for c in cols if c in df.columns and is_identifier_column(df[c])}
 
 
 # --------------------------------------------------------------------------- #
@@ -721,6 +771,33 @@ def detect_missing_numeric(df: pd.DataFrame) -> list[dict]:
         if s.empty:
             continue
         pct = round(100 * missing / len(df), 1)
+        if is_identifier_column(df[col]):
+            # A missing identifier is a real data-integrity signal worth
+            # flagging, but filling it with a mean/median is meaningless — an
+            # invented ID is worse than a blank one. Offer only drop / leave.
+            candidates.append(
+                {
+                    "id": f"missing_numeric::{col}",
+                    "kind": "missing_numeric",
+                    "column": str(col),
+                    "description": (
+                        f"Column '{col}' looks like an identifier and is "
+                        f"missing {missing} value(s) ({pct}%)."
+                    ),
+                    "issue_note": f"missing {pct}% of its values",
+                    "affected_count": missing,
+                    "affected_pct": pct,
+                    "detail": {"missing_count": missing, "is_identifier": True},
+                    "allowed_actions": ["drop_rows", LEAVE_AS_IS],
+                    "default_action": LEAVE_AS_IS,
+                    "action": LEAVE_AS_IS,
+                    "reason": (
+                        "This is an identifier, so a computed fill value would be "
+                        "invented data. Drop the affected rows or leave them as-is."
+                    ),
+                }
+            )
+            continue
         mean_val = round(float(s.mean()), 2)
         median_val = round(float(s.median()), 2)
         candidates.append(
@@ -761,6 +838,8 @@ def detect_outliers(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
     for col in df.select_dtypes(include=[np.number]).columns:
+        if is_identifier_column(df[col]):
+            continue  # an "outlier" ID is meaningless — IDs aren't measured
         s = df[col].dropna()
         if len(s) < 10:
             continue
@@ -902,6 +981,8 @@ def detect_range_violations(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
     for col in df.select_dtypes(include=[np.number]).columns:
+        if is_identifier_column(df[col]):
+            continue  # range rules (e.g. non-negative) don't apply to IDs
         s = df[col].dropna()
         if s.empty:
             continue
@@ -1294,6 +1375,8 @@ def compute_summary_stats(df: pd.DataFrame, types: dict[str, str]) -> dict:
     stats: dict = {"row_count": int(len(df)), "column_count": int(len(df.columns))}
 
     numeric_cols = [c for c, t in types.items() if t == "number" and c in df.columns]
+    numeric_cols = [c for c in numeric_cols
+                    if c not in identifier_columns(df, numeric_cols)]
     date_cols = [c for c, t in types.items() if t == "date" and c in df.columns]
     cat_cols = [c for c, t in types.items() if t == "category" and c in df.columns]
 

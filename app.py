@@ -1177,27 +1177,30 @@ def assistant_chat(df_full: pd.DataFrame, df_view: pd.DataFrame,
             API_KEY, text, current_types(df_full),
             dashboard_config(kpis, specs),
             st.session_state.filters, history[:-1],
+            identifiers=profiling.identifier_columns(df_full),
         )
     reply = apply_chat_turn(df_full, df_view, turn)
     history.append({"role": "assistant", "content": reply})
     st.rerun()
 
 
-KPI_AGGS = {"sum": pd.Series.sum, "average": pd.Series.mean,
-            "median": pd.Series.median, "min": pd.Series.min,
-            "max": pd.Series.max}
+KPI_AGGS = {"count": lambda s: s.notna().sum(), "sum": pd.Series.sum,
+            "average": pd.Series.mean, "median": pd.Series.median,
+            "min": pd.Series.min, "max": pd.Series.max}
 
 
 def add_scorecard_form(df: pd.DataFrame) -> None:
     """Inline form (inside the Edit dashboard expander): add one scorecard."""
     st.markdown("**➕ Add a scorecard**")
-    numeric_cols = [c for c in df.columns
-                    if pd.api.types.is_numeric_dtype(df[c])]
-    if not numeric_cols:
-        st.info("Scorecards need a numeric column — this data has none.")
-        return
-    col = st.selectbox("Column", numeric_cols, key="add_kpi_col")
-    agg = st.selectbox("Value", sorted(KPI_AGGS), key="add_kpi_agg")
+    ids = profiling.identifier_columns(df)
+    col = st.selectbox("Column", list(df.columns), key="add_kpi_col")
+    # Sum/average/etc. only make sense for a real numeric measure. Identifiers
+    # and non-numeric columns can only be counted.
+    if pd.api.types.is_numeric_dtype(df[col]) and col not in ids:
+        agg_choices = sorted(KPI_AGGS)
+    else:
+        agg_choices = ["count"]
+    agg = st.selectbox("Value", agg_choices, key="add_kpi_agg")
     label = st.text_input("Label (optional)", key="add_kpi_label",
                           placeholder="e.g. Best order")
     if st.button("Add to dashboard", use_container_width=True,
@@ -1215,7 +1218,28 @@ def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
     """Render a user-added scorecard spec; pandas computes the value."""
     if spec["column"] not in df.columns:
         return None
-    series = pd.to_numeric(df[spec["column"]], errors="coerce")
+    col = df[spec["column"]]
+    # Count works on any column (including identifiers) and counts non-null
+    # records — computed on the raw column, not a numeric coercion.
+    if spec["agg"] == "count":
+        value_str = theme.compact(float(col.notna().sum()))
+        return {
+            "id": spec["id"], "label": spec["label"],
+            "html": theme.kpi_card(spec["label"], value_str,
+                                   "count of records", "flat", "rows"),
+        }
+    # Backstop: a stale spec may still point an additive aggregate at an
+    # identifier. Summing/averaging an ID is meaningless, so fall back to a
+    # non-null record count instead of a misleading number.
+    if (spec["agg"] in ("sum", "average", "median")
+            and profiling.is_identifier_column(col)):
+        value_str = theme.compact(float(col.notna().sum()))
+        return {
+            "id": spec["id"], "label": spec["label"],
+            "html": theme.kpi_card(spec["label"], value_str,
+                                   "count of records", "flat", "rows"),
+        }
+    series = pd.to_numeric(col, errors="coerce")
     value = KPI_AGGS[spec["agg"]](series)
     value_str = "—" if pd.isna(value) else theme.compact(float(value))
     icon = "sum" if spec["agg"] == "sum" else "avg"
@@ -1229,11 +1253,15 @@ def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
 def add_chart_form(df: pd.DataFrame) -> None:
     """Inline form (inside the Edit dashboard expander): add one chart."""
     st.markdown("**➕ Add a chart**")
+    ids = profiling.identifier_columns(df)
     kind = st.selectbox("Chart type", sorted(charts.VALID_CHART_TYPES))
     x = st.selectbox("X axis", list(df.columns), key="add_x")
     y = agg = None
     if kind in ("line", "bar", "scatter"):
-        y = st.selectbox("Y axis", list(df.columns), key="add_y")
+        # Identifiers aren't measurable quantities, so keep them out of the
+        # y-axis (the summed/plotted value).
+        y_choices = [c for c in df.columns if c not in ids]
+        y = st.selectbox("Y axis", y_choices, key="add_y")
     if kind in ("line", "bar"):
         agg = st.selectbox("Aggregation", sorted(charts.VALID_AGGS))
     if st.button("Add to dashboard", use_container_width=True):
