@@ -1,0 +1,579 @@
+# Dashboard Implementation Spec
+
+## Purpose
+
+This document describes how the ClearSheet dashboard is implemented, with a
+focus on:
+
+- how graphs are generated
+- how graphs are rendered
+- which libraries are involved
+- how the dashboard state is assembled
+- where AI is used and where it is explicitly not used
+
+The implementation is centered around four modules:
+
+- `app.py`: Streamlit UI, session state, and dashboard assembly
+- `charts.py`: chart-spec generation, validation, and Plotly figure creation
+- `profiling.py`: deterministic pandas-based data preparation and summary stats
+- `ai.py`: optional AI ranking, retitling, and summary narration
+
+
+## Stack
+
+### Runtime/UI
+
+- `Streamlit`
+  - page shell
+  - sidebar
+  - file upload
+  - controls and toggles
+  - chart mounting via `st.plotly_chart(...)`
+
+### Data engine
+
+- `pandas`
+  - file loading
+  - type coercion
+  - grouping
+  - aggregation
+  - date parsing
+  - resampling
+  - summary-stat computation
+
+### Charting
+
+- `plotly.express`
+  - line, bar, scatter, histogram figure construction
+- `plotly.graph_objects`
+  - template definition
+- `plotly.io`
+  - template registration under the name `clearsheet`
+
+### Optional AI
+
+- `groq` SDK
+  - schema commentary
+  - chart ranking and retitling
+  - plain-language summary generation
+
+AI is not used to compute metrics, aggregations, axes, or plotted values.
+
+
+## High-Level Flow
+
+The dashboard is produced only after the user approves the review step.
+
+1. User uploads a CSV or Excel file in `app.py`.
+2. `profiling.profile_dataframe(...)` computes deterministic profile facts.
+3. User approves or overrides cleaning and final schema.
+4. `profiling.apply_cleaning_fixes(...)` creates `df_cleaned`.
+5. `profiling.apply_schema(...)` creates `df_final`.
+6. `profiling.schema_types(...)` builds a `column -> final type` mapping.
+7. `charts.candidate_charts(df_final, types)` creates candidate chart specs.
+8. `charts.validate_spec(...)` filters invalid specs.
+9. `ai.rank_charts(...)` optionally reorders and retitles the validated specs.
+10. The first `DEFAULT_CHART_COUNT` specs are marked visible by default.
+11. `profiling.compute_summary_stats(...)` computes KPI/summary inputs.
+12. `step_dashboard()` renders KPI cards, summary card, and Plotly charts.
+
+The actual dashboard render happens in `app.py` when `step == 3`.
+
+
+## Rendering Entry Point
+
+The chart rendering path is:
+
+1. `step_dashboard()` selects the visible specs from session state.
+2. For each visible spec, it calls:
+
+   `charts.build_figure(df, spec)`
+
+3. The returned Plotly figure is mounted with:
+
+   `st.plotly_chart(..., use_container_width=True, config={"displayModeBar": False})`
+
+This means Streamlit is the host container, but Plotly is the graph renderer.
+
+
+## Source of Truth for Dashboard State
+
+Dashboard state is stored in `st.session_state` in `app.py`.
+
+Relevant keys:
+
+- `df_final`: fully approved dataset used by the dashboard
+- `chart_specs`: all validated chart specs available to render
+- `visible_charts`: chart ids currently enabled in the sidebar
+- `stats`: deterministic summary stats used for KPI cards and summary
+- `summary_text`: summary text shown above the charts
+- `summary_is_ai`: whether summary text came from AI or fallback logic
+- `custom_kpis`: user-added scorecard specs
+- `custom_chart_count` / `custom_kpi_count`: id counters
+
+The dashboard does not recompute chart specs on every widget interaction.
+Instead, it persists generated specs in session state and toggles visibility.
+
+
+## Graph Generation Model
+
+Graph generation is spec-driven.
+
+A chart spec is a plain dictionary with this shape:
+
+```python
+{
+    "id": "chart_0",
+    "type": "line" | "bar" | "scatter" | "histogram",
+    "x": "<column name>",
+    "y": "<column name or None>",
+    "agg": "sum" | "mean" | "count" | None,
+    "title": "<display title>",
+}
+```
+
+These specs are created by heuristics in `charts.candidate_charts(...)`.
+
+### Candidate generation rules
+
+The logic is intentionally simple and deterministic:
+
+- first date column + up to first 3 numeric columns -> line charts
+- up to first 2 category columns + up to first 2 numeric columns -> bar charts
+- first 2 numeric columns -> one scatter plot
+- up to first 2 numeric columns -> histogram charts
+
+The module caps total candidates at `MAX_CANDIDATE_CHARTS` from `config.py`.
+
+Current dashboard constants:
+
+- `MAX_CANDIDATE_CHARTS = 10`
+- `DEFAULT_CHART_COUNT = 4`
+- `MAX_BAR_CATEGORIES = 15`
+
+### Type dependency
+
+Chart generation depends on the approved final schema, not raw pandas dtypes.
+
+That matters because:
+
+- the user can relabel columns
+- the user can override types
+- cleaning fixes may change downstream parseability
+
+So the dashboard is generated from `df_final + schema_types`, not from the raw
+upload.
+
+
+## Validation Layer
+
+Every chart spec is validated before rendering by `charts.validate_spec(...)`.
+
+Validation checks:
+
+- spec must be a dict
+- `type` must be one of:
+  - `line`
+  - `bar`
+  - `scatter`
+  - `histogram`
+- `x` must exist in the dataframe
+- `y` must exist for `line`, `bar`, and `scatter`
+- `agg` must be valid for `line` and `bar`
+
+This is the gate that prevents bad AI output or invalid user-defined chart
+combinations from crashing the renderer.
+
+
+## AI Role in Charting
+
+AI does not create the initial chart universe.
+
+It only receives already-generated candidate specs plus approved column types.
+Its job is:
+
+- choose the most relevant charts
+- reorder them
+- optionally replace chart titles with better business-facing titles
+
+`ai.rank_charts(...)` returns a list like:
+
+```python
+[{"id": "chart_2", "title": "Monthly revenue trend"}]
+```
+
+The app then:
+
+- matches those ids back to real specs
+- rewrites the title when provided
+- preserves all non-selected specs after the selected ones
+
+If AI is unavailable or fails:
+
+- the heuristic chart order is used unchanged
+- the first `DEFAULT_CHART_COUNT` charts become visible
+
+
+## Chart Rendering Rules by Type
+
+All figures are built in `charts.build_figure(...)`.
+
+### 1. Line charts
+
+Input rule:
+
+- uses columns `x=date`, `y=numeric`
+
+Processing:
+
+- keeps only non-null rows for `x` and `y`
+- coerces `x` with `pd.to_datetime(..., errors="coerce")`
+- drops rows that still fail date parsing
+
+Aggregation behavior:
+
+- if date span is greater than 92 days, or unique dates exceed 200:
+  - resample to month start with `resample("MS").agg(agg)`
+- else:
+  - group directly by date and aggregate
+
+Presentation:
+
+- Plotly Express line chart
+- markers shown only when result length is `<= 40`
+- unified hover mode on x-axis
+- y-axis uses compact numeric tick formatting
+- hover date format is `"%b %d, %Y"`
+
+Implication:
+
+Longer time series are automatically compressed to monthly buckets to avoid
+over-dense plots.
+
+### 2. Bar charts
+
+Input rule:
+
+- uses columns `x=category`, `y=numeric`
+
+Processing:
+
+- drop null rows
+- `groupby(category)[numeric].agg(agg)`
+- sort descending
+- keep top `MAX_BAR_CATEGORIES`
+- reverse sort for horizontal display so the largest bar appears at the top
+
+Presentation:
+
+- horizontal bar chart
+- numeric value labels displayed outside bars
+- compact tick formatting on x-axis
+- no y-grid
+
+Implication:
+
+This chart is optimized for ranked category comparison, not exhaustive
+category browsing.
+
+### 3. Scatter charts
+
+Input rule:
+
+- uses `x=numeric`, `y=numeric`
+
+Processing:
+
+- rows missing either axis are dropped
+- no aggregation is applied
+- each point corresponds to one row
+
+Presentation:
+
+- Plotly Express scatter
+- semi-transparent points
+- white outline around markers
+- compact numeric tick formatting on both axes
+
+Implication:
+
+This is the only default chart type that stays at row-level granularity.
+
+### 4. Histograms
+
+Input rule:
+
+- uses one numeric column on `x`
+
+Processing:
+
+- null x values are dropped
+- no explicit binning logic is coded here, so Plotly chooses defaults
+
+Presentation:
+
+- amber bars
+- hover shows `x` and row count
+- reduced bar gap
+
+Implication:
+
+Distribution behavior is mostly delegated to Plotly’s histogram defaults.
+
+
+## Styling System
+
+The charts use a custom Plotly template registered in `charts.py` as
+`pio.templates["clearsheet"]`.
+
+### Template defaults
+
+- colorway:
+  - deep teal
+  - amber
+  - mid teal
+  - rust
+  - muted green-gray
+- font:
+  - `Inter, sans-serif`
+- transparent `paper_bgcolor`
+- transparent `plot_bgcolor`
+- dotted grid lines using theme grid color
+- custom hover label colors
+- compact margins
+
+Every figure ends with:
+
+```python
+fig.update_layout(template="clearsheet", height=320, showlegend=False)
+```
+
+### Card and page styling
+
+The surrounding dashboard chrome is not Plotly. It is custom CSS from
+`theme.py`, injected into Streamlit through:
+
+```python
+st.markdown(theme.GLOBAL_CSS, unsafe_allow_html=True)
+```
+
+Important chart-container styles:
+
+- white card background
+- light border
+- rounded corners
+- small header area above each chart
+- chart title in `Fraunces`
+- subtitle in muted `Inter`
+
+The actual title shown above the chart is not the Plotly figure title. It is
+HTML rendered by Streamlit immediately before the Plotly chart.
+
+
+## KPI Row and Summary Generation
+
+The dashboard is more than graphs. It also includes KPI cards and one summary
+block above the chart grid.
+
+### KPI cards
+
+Built in `build_kpis(...)` in `app.py`.
+
+Inputs:
+
+- `stats` from `profiling.compute_summary_stats(...)`
+
+Built-in cards include:
+
+- rows analyzed
+- total of primary numeric metric
+- average of primary numeric metric
+- top category value
+
+Custom KPI cards can be added from the sidebar using numeric columns and
+aggregations from:
+
+- `sum`
+- `average`
+- `median`
+- `min`
+- `max`
+
+### Summary block
+
+`profiling.compute_summary_stats(...)` produces a deterministic summary payload:
+
+- row count
+- column count
+- numeric column stats
+- top category shares
+- date ranges
+- simple first-half vs second-half trend
+- missing-value counts
+
+Then:
+
+- `ai.business_summary(...)` converts those stats into prose if AI is enabled
+- otherwise `ai.fallback_summary(...)` provides a deterministic text summary
+
+
+## Sidebar Editing Model
+
+Once the dashboard exists, the sidebar becomes an editor for visibility and
+extensions.
+
+Supported interactions:
+
+- toggle built-in KPI cards on/off
+- toggle generated charts on/off
+- add custom scorecards
+- add custom charts
+
+Custom charts use the same spec structure as generated charts and still go
+through `charts.validate_spec(...)`.
+
+If valid:
+
+- the spec is appended to `chart_specs`
+- its id is appended to `visible_charts`
+
+So user-added charts and heuristic charts share the same render pipeline.
+
+
+## Error Handling and Fallbacks
+
+### No AI key
+
+The dashboard still works:
+
+- chart candidates still come from heuristics
+- validation still runs
+- visible defaults still work
+- summary uses fallback text
+
+### Bad AI output
+
+AI responses are treated as optional and untrusted:
+
+- strict JSON expected
+- retries are limited
+- hallucinated ids are discarded
+- invalid types or titles do not block the dashboard
+
+### Chart render failure
+
+Each chart render is wrapped in `try/except` in `step_dashboard()`.
+If a figure build fails, the app shows a warning for that chart and continues.
+
+
+## Constraints and Current Behavior
+
+### Hard-coded chart vocabulary
+
+Only four chart types are supported out of the box:
+
+- line
+- bar
+- scatter
+- histogram
+
+There are no:
+
+- stacked bars
+- grouped bars
+- area charts
+- pie charts
+- box plots
+- heatmaps
+- dual-axis charts
+
+### Single-series assumptions
+
+Generated charts are single-series charts. There is no automatic `color=...`
+split or faceting.
+
+### Limited semantic selection
+
+The chart heuristic only inspects the first few columns of each approved type:
+
+- first date column
+- first few numeric columns
+- first few category columns
+
+This keeps generation simple but means relevant later columns may never become
+default candidates.
+
+### Fixed chart height
+
+All charts render at `height=320`.
+
+### Histogram bin control
+
+Histogram binning is left to Plotly defaults. There is no project-specific
+bin-size policy in the code.
+
+
+## Exact Answer: How Are the Graphs Being Rendered?
+
+They are rendered by Plotly figures built in `charts.build_figure(...)` and
+mounted into the Streamlit page with `st.plotly_chart(...)` inside
+`step_dashboard()`.
+
+More specifically:
+
+1. `pandas` prepares or aggregates the data.
+2. `plotly.express` builds the figure object.
+3. `fig.update_traces(...)` and `fig.update_layout(...)` apply project styling.
+4. The custom Plotly template `clearsheet` supplies default theme behavior.
+5. Streamlit embeds the resulting Plotly figure in a two-column dashboard grid.
+
+
+## Module Responsibilities Summary
+
+### `app.py`
+
+- owns UI flow
+- stores session state
+- triggers chart generation after schema approval
+- renders the dashboard
+
+### `charts.py`
+
+- defines valid chart types and aggregations
+- creates candidate chart specs
+- validates specs
+- converts specs into Plotly figures
+
+### `profiling.py`
+
+- computes deterministic profile facts
+- applies cleaning and schema transformations
+- computes summary stats for KPI cards and summaries
+
+### `ai.py`
+
+- optionally reorders and retitles chart specs
+- optionally writes summary prose
+- never computes chart data
+
+
+## Recommended Extension Points
+
+If you want to evolve this dashboard implementation, the safest extension
+points are:
+
+1. `charts.candidate_charts(...)`
+   - add more candidate-generation logic
+2. `charts.validate_spec(...)`
+   - expand the supported spec schema
+3. `charts.build_figure(...)`
+   - add new figure builders
+4. `profiling.compute_summary_stats(...)`
+   - enrich KPI and summary inputs
+5. `add_chart_form(...)` in `app.py`
+   - expose more chart controls to the user
+
+The main architectural rule worth keeping is the current one:
+
+`pandas computes, AI communicates`.
+
