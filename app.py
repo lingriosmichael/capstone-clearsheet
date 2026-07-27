@@ -45,6 +45,12 @@ DEFAULTS = {
     "summary_text": "",
     "stats": None,
     "summary_is_ai": False,
+    "context_dataset_about": "",  # what the dataset represents
+    "context_focus": "",     # what the narrative should emphasize
+    "context_business_question": "",  # what business question to help answer
+    "dataset_context": "",   # optional extra notes for the summary
+    "summary_context_applied": "",  # context last used for the stored summary
+    "summary_cache": {},     # cached summaries keyed by filters + context
     "custom_chart_count": 0,
     "custom_kpis": [],       # user-added scorecard specs
     "custom_kpi_count": 0,
@@ -108,6 +114,82 @@ init_state()
 st.session_state.setdefault("view", "landing")  # "landing" | "app"
 API_KEY = get_api_key()
 AI_ON = ai.is_available(API_KEY)
+
+
+def current_summary_context() -> dict | None:
+    """Structured narrative context for the plain-language summary."""
+    context = {
+        "dataset_about": (st.session_state.context_dataset_about or "").strip(),
+        "focus": (st.session_state.context_focus or "").strip(),
+        "business_question": (
+            st.session_state.context_business_question or ""
+        ).strip(),
+        "additional_notes": (st.session_state.dataset_context or "").strip(),
+    }
+    return {k: v for k, v in context.items() if v} or None
+
+
+def summary_context_signature(context: dict | None = None) -> str:
+    return json.dumps(context or {}, sort_keys=True, default=str)
+
+
+def render_context_editor() -> None:
+    st.caption(
+        "The summary is always written for a non-technical audience. Add "
+        "business context so it can tell a clearer story."
+    )
+    left, right = st.columns(2)
+    with left:
+        st.text_input(
+            "What is this dataset about?",
+            key="context_dataset_about",
+            placeholder="Example: Ecommerce orders for our DACH online shop",
+        )
+        st.text_input(
+            "What business question should this help answer?",
+            key="context_business_question",
+            placeholder="Example: Where are returns creating the biggest operational pressure?",
+        )
+    with right:
+        st.text_input(
+            "What should the summary focus on?",
+            key="context_focus",
+            placeholder="Example: Return risk, channel mix, and the patterns that matter most",
+        )
+    st.text_area(
+        "Additional notes (optional)",
+        key="dataset_context",
+        height=110,
+        placeholder=(
+            "Example: Keep it narrative, not technical. Lead with the main "
+            "takeaway, then explain what stands out and why it matters."
+        ),
+    )
+
+
+def build_summary_text(
+    stats: dict, context: dict | None = None
+) -> tuple[str, bool]:
+    """Generate one summary from deterministic stats plus optional context."""
+    summary = ai.business_summary(API_KEY, stats, context=context)
+    return (summary or ai.fallback_summary(stats, context=context), summary is not None)
+
+
+def store_base_summary(stats: dict) -> None:
+    """Refresh the full-dataset narrative stored in session state."""
+    context = current_summary_context()
+    text, is_ai = build_summary_text(stats, context)
+    st.session_state.summary_text = text
+    st.session_state.summary_is_ai = is_ai
+    st.session_state.summary_context_applied = summary_context_signature(context)
+
+
+def filtered_summary_key(filters: list[dict], context: dict | None) -> str:
+    return json.dumps(
+        {"filters": filters, "context": context or {}},
+        sort_keys=True,
+        default=str,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -581,6 +663,10 @@ def step_upload() -> None:
     with st.expander("🔗 Add another table (optional)", expanded=merging):
         render_merge_form(df)
 
+    with st.container(border=True):
+        st.markdown("**Add context for the summary**")
+        render_context_editor()
+
     if not merging:
         btn_col, _ = st.columns([1, 3])
         with btn_col:
@@ -777,6 +863,13 @@ def step_review() -> None:
     if review and review.get("overview"):
         st.info(f"🤖 {review['overview']}")
 
+    with st.expander("📝 Dataset context", expanded=bool(current_summary_context())):
+        st.caption(
+            "This context frames the plain-language narrative, but never "
+            "changes the underlying data."
+        )
+        render_context_editor()
+
     issues = st.session_state.profile["issues"]
     if issues:
         with st.expander(f"⚠️ {len(issues)} thing(s) worth knowing", expanded=True):
@@ -890,11 +983,8 @@ def step_review() -> None:
                 # Summary: AI narration of pandas-computed stats, or template.
                 stats = profiling.compute_summary_stats(df_final, types)
                 st.session_state.stats = stats
-                summary = ai.business_summary(API_KEY, stats)
-                st.session_state.summary_is_ai = summary is not None
-                st.session_state.summary_text = summary or ai.fallback_summary(
-                    stats
-                )
+                st.session_state.summary_cache = {}
+                store_base_summary(stats)
 
                 st.session_state.df_final = df_final
                 st.session_state.chart_specs = specs
@@ -1403,12 +1493,52 @@ def step_dashboard() -> None:
             with col:
                 st.markdown(kpi["html"], unsafe_allow_html=True)
 
+    with st.expander("📝 Dataset context", expanded=False):
+        st.caption(
+            "Update the business context behind the narrative. Refresh to "
+            "apply changes to the saved full-dataset summary."
+        )
+        render_context_editor()
+        if (
+            summary_context_signature(current_summary_context())
+            != (st.session_state.summary_context_applied or "")
+        ):
+            st.warning(
+                "The context has changed. Refresh the narrative to apply it to "
+                "the stored dashboard summary."
+            )
+            if st.button("Refresh narrative with this context",
+                         use_container_width=True):
+                st.session_state.summary_cache = {}
+                store_base_summary(
+                    st.session_state.stats
+                    or {"row_count": len(df_full), "column_count": len(df_full.columns)}
+                )
+                st.rerun()
+
     # --- "In plain language" summary card ---
     if active:
-        summary_text = (ai.fallback_summary(view_stats) if not df.empty
-                        else "No rows match the active filters.")
-        st.markdown(theme.summary_card(summary_text, False),
-                    unsafe_allow_html=True)
+        if df.empty:
+            st.markdown(
+                theme.summary_card("No rows match the active filters.", False),
+                unsafe_allow_html=True,
+            )
+        else:
+            context = current_summary_context()
+            cache_key = filtered_summary_key(
+                active, context
+            )
+            cached = st.session_state.summary_cache.get(cache_key)
+            if cached is None:
+                text, is_ai = build_summary_text(
+                    view_stats, context
+                )
+                cached = {"text": text, "is_ai": is_ai}
+                st.session_state.summary_cache[cache_key] = cached
+            st.markdown(
+                theme.summary_card(cached["text"], cached["is_ai"]),
+                unsafe_allow_html=True,
+            )
         st.caption("Summary recomputed for the filtered view.")
     else:
         st.markdown(
@@ -1416,6 +1546,8 @@ def step_dashboard() -> None:
                                st.session_state.summary_is_ai),
             unsafe_allow_html=True,
         )
+        if st.session_state.summary_context_applied:
+            st.caption("Narrative framed using your dataset context.")
         if not st.session_state.summary_is_ai and AI_ON is False:
             st.caption("Add a Groq API key to get a richer, AI-written summary.")
 

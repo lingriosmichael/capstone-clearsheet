@@ -68,18 +68,25 @@ AI is not used to compute metrics, aggregations, axes, or plotted values.
 The dashboard is produced only after the user approves the review step.
 
 1. User uploads a CSV or Excel file in `app.py`.
-2. `profiling.profile_dataframe(...)` computes deterministic profile facts.
-3. User approves or overrides cleaning and final schema.
-4. `profiling.apply_cleaning_fixes(...)` creates `df_cleaned`.
-5. `profiling.apply_schema(...)` creates `df_final`.
-6. `profiling.schema_types(...)` builds a `column -> final type` mapping.
-7. `charts.candidate_charts(df_final, types)` creates candidate chart specs.
-8. `charts.validate_spec(...)` filters invalid specs.
-9. `ai.rank_charts(...)` optionally reorders and retitles the validated specs.
-10. The first `DEFAULT_CHART_COUNT` specs are marked visible by default.
-11. `profiling.compute_summary_stats(...)` computes KPI/summary inputs.
-12. `step_dashboard()` renders KPI cards, summary card, and Plotly charts.
-13. The user can then keep editing the dashboard through sidebar controls or
+2. The user can optionally add structured narrative context in Upload:
+   - what the dataset is about
+   - who the summary is for
+   - what it should focus on
+   - extra narrative notes
+3. `profiling.profile_dataframe(...)` computes deterministic profile facts.
+4. User approves or overrides cleaning and final schema.
+5. `profiling.apply_cleaning_fixes(...)` creates `df_cleaned`.
+6. `profiling.apply_schema(...)` creates `df_final`.
+7. `profiling.schema_types(...)` builds a `column -> final type` mapping.
+8. `charts.candidate_charts(df_final, types)` creates candidate chart specs.
+9. `charts.validate_spec(...)` filters invalid specs.
+10. `ai.rank_charts(...)` optionally reorders and retitles the validated specs.
+11. The first `DEFAULT_CHART_COUNT` specs are marked visible by default.
+12. `profiling.compute_summary_stats(...)` computes KPI/summary inputs.
+13. `store_base_summary(...)` builds the first plain-language summary from
+    deterministic stats plus optional user context.
+14. `step_dashboard()` renders KPI cards, summary card, and Plotly charts.
+15. The user can then keep editing the dashboard through sidebar controls or
     the assistant chat without regenerating the whole dashboard.
 
 The actual dashboard render happens in `app.py` when `step == 3`.
@@ -113,6 +120,13 @@ Relevant keys:
 - `stats`: deterministic summary stats used for KPI cards and summary
 - `summary_text`: summary text shown above the charts
 - `summary_is_ai`: whether summary text came from AI or fallback logic
+- `context_dataset_about`: structured field describing what the dataset is about
+- `context_audience`: structured field describing the target reader
+- `context_focus`: structured field describing what the summary should emphasize
+- `dataset_context`: optional freeform narrative notes
+- `summary_context_applied`: normalized snapshot of the context used for the
+  stored unfiltered dashboard summary
+- `summary_cache`: cached summaries keyed by `filters + context`
 - `custom_kpis`: user-added scorecard specs
 - `custom_chart_count` / `custom_kpi_count`: id counters
 - `types`: approved column-type map used as assistant context
@@ -126,6 +140,13 @@ Relevant keys:
 
 The dashboard does not recompute chart specs on every widget interaction.
 Instead, it persists generated specs in session state and toggles visibility.
+
+The summary behaves similarly:
+
+- the full-dataset summary is stored once after approval
+- filtered summaries are recomputed on demand
+- filtered summaries are cached by active filters plus current narrative
+  context
 
 
 ## Graph Generation Model
@@ -494,16 +515,87 @@ Identifiers are a special case:
 
 - row count
 - column count
-- numeric column stats
+- numeric column stats:
+  - sum
+  - mean
+  - median
+  - min
+  - max
+  - standard deviation
+  - spread as a percent of mean when available
 - top category shares
+- category concentration patterns:
+  - leading category
+  - runner-up when available
+  - lead gap in percentage points
+  - top-3 share
 - date ranges
-- simple first-half vs second-half trend
+- simple first-half vs second-half trend:
+  - first-half total
+  - second-half total
+  - percentage change
+  - coarse direction (`up` / `down` / `flat`)
 - missing-value counts
+- top missingness patterns with percentages
 
 Then:
 
-- `ai.business_summary(...)` converts those stats into prose if AI is enabled
-- otherwise `ai.fallback_summary(...)` provides a deterministic text summary
+- `current_summary_context()` assembles optional user-provided context from
+  Upload/Review/Dashboard:
+  - dataset purpose
+  - audience
+  - focus
+  - extra notes
+- `ai.business_summary(...)` converts the stats plus that context into prose if
+  AI is enabled
+- otherwise `ai.fallback_summary(...)` produces a deterministic text summary
+  from the same stats and context
+
+### Summary context model
+
+The summary has a dedicated context feature that lives outside the dataset
+itself.
+
+Users can edit it in three places:
+
+- Upload
+- Review
+- Dashboard
+
+The fields are:
+
+- `What is this dataset about?`
+- `Who is the summary for?`
+- `What should the summary focus on?`
+- `Additional notes`
+
+This context is framing, not evidence.
+
+That means:
+
+- it can change tone, emphasis, and audience language
+- it cannot override computed facts
+- it must not introduce unsupported claims
+
+### Full vs filtered summary behavior
+
+There are two summary modes in the dashboard:
+
+1. Full dataset summary
+   - generated once when the dashboard is approved
+   - stored in `summary_text` / `summary_is_ai`
+   - tied to a snapshot of the context in `summary_context_applied`
+2. Filtered summary
+   - recomputed from the filtered dataframe
+   - uses the current structured context
+   - cached in `summary_cache`
+
+If the user edits context in Dashboard after build:
+
+- the stored full-dataset summary is marked stale
+- a `Refresh narrative with this context` action regenerates it
+- filtered summaries automatically use the latest context because their cache
+  key includes context
 
 
 ## Sidebar Editing Model
@@ -711,7 +803,8 @@ The dashboard still works:
 - chart candidates still come from heuristics
 - validation still runs
 - visible defaults still work
-- summary uses fallback text
+- summary uses deterministic fallback text
+- structured summary context is still used by that fallback
 
 ### Bad AI output
 
@@ -730,6 +823,16 @@ Assistant chat is also fail-safe:
 - invalid filter/query/chart specs are rechecked in Python
 - impossible requests do not mutate the dashboard state
 - manual controls remain available as a non-AI fallback
+
+### Summary-context mismatch
+
+The dashboard also handles narrative-context drift explicitly:
+
+- if the current Dashboard context differs from the one used to build the
+  stored summary, the app warns that the narrative is stale
+- the stored full-dataset summary is not silently mutated
+- filtered summaries are safe to recompute because they are derived from
+  current filters plus current context
 
 ### Chart render failure
 
@@ -774,6 +877,17 @@ The chart heuristic only inspects the first few columns of each approved type:
 This keeps generation simple but means relevant later columns may never become
 default candidates.
 
+### Narrative quality still depends on the stats payload
+
+Structured context improves framing, but it does not let the model infer facts
+that are not present in `compute_summary_stats(...)`.
+
+So better storytelling comes from the combination of:
+
+- richer deterministic signals
+- stronger prompts
+- clearer user context
+
 ### Fixed chart height
 
 All charts render at `height=320`.
@@ -807,6 +921,8 @@ More specifically:
 - stores session state
 - triggers chart generation after schema approval
 - renders the dashboard
+- collects and edits structured summary context
+- caches filtered summaries
 
 ### `charts.py`
 
@@ -821,6 +937,7 @@ More specifically:
 - applies cleaning and schema transformations
 - computes summary stats for KPI cards and summaries
 - detects identifier columns
+- derives narrative-ready signals for the summary payload
 
 ### `ai.py`
 
@@ -828,6 +945,7 @@ More specifically:
 - optionally writes summary prose
 - optionally parses assistant chat intents
 - optionally writes chart interpretations
+- uses structured summary context for framing when present
 - never computes chart data
 
 ### `views.py`

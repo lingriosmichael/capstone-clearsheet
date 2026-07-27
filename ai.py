@@ -200,19 +200,36 @@ def rank_charts(
 # 3) Business summary — narrate pandas-computed stats
 # --------------------------------------------------------------------------- #
 _SUMMARY_SYSTEM = (
-    "You are a friendly business analyst. You receive statistics that were "
-    "computed programmatically from the user's data. Write a 120-180 word "
-    "plain-language summary of the key takeaways for a non-technical manager: "
-    "trends, standouts, and anything worth attention. Use ONLY the numbers "
-    "provided — never invent or extrapolate figures. No headings, no bullet "
-    "points, no markdown; just warm, clear prose."
+    "You are a strong business storyteller writing for a non-technical "
+    "audience. You receive statistics computed programmatically from the "
+    "user's data, plus optional business context supplied by the user. The "
+    "context may include what the dataset is about, what business question the "
+    "summary should help answer, what to focus on, and extra narrative notes. "
+    "Write 110-160 words of plain-language narrative prose. Lead with the "
+    "single most important takeaway, then explain the most relevant pattern or "
+    "imbalance, then close with why that matters in business terms. Use the "
+    "context to choose emphasis and language, but never as factual evidence. "
+    "Use ONLY the computed facts provided for claims, numbers, and "
+    "comparisons. Prefer a few high-signal numbers over a long metric list. "
+    "Avoid technical phrasing such as 'dataset', 'records', 'variables', "
+    "'mean', 'median', 'standard deviation', or methodology commentary unless "
+    "there is no clearer plain-English alternative. Never say 'this dataset "
+    "appears to represent'. Never invent causes, motives, or unsupported "
+    "recommendations. No headings, no bullet points, no markdown; just clear, "
+    "natural storytelling prose."
 )
 
 
-def business_summary(api_key: str | None, stats: dict) -> str | None:
+def business_summary(
+    api_key: str | None, stats: dict, context: dict | None = None
+) -> str | None:
     if not is_available(api_key):
         return None
-    text = _chat(api_key, _SUMMARY_SYSTEM, json.dumps(stats))
+    payload = {
+        "summary_stats": stats,
+        "dataset_context": context or None,
+    }
+    text = _chat(api_key, _SUMMARY_SYSTEM, json.dumps(payload))
     return text.strip() if text else None
 
 
@@ -365,37 +382,71 @@ def propose_consistency_rules(api_key: str | None, profile: dict) -> list[dict] 
     return rules[:5] or None
 
 
-def fallback_summary(stats: dict) -> str:
-    """Templated summary from the same stats — used when AI is unavailable."""
-    parts = [
-        f"Your dataset contains {stats['row_count']:,} rows across "
-        f"{stats['column_count']} columns."
-    ]
+def fallback_summary(stats: dict, context: dict | None = None) -> str:
+    """Deterministic summary from the same stats — used when AI is unavailable."""
+    parts = []
+    if context:
+        if context.get("dataset_about"):
+            parts.append(f"For {context['dataset_about']}, the clearest story starts with the overall shape of the data.")
+        if context.get("focus"):
+            parts.append(f"The focus here is on {context['focus']}.")
+        if context.get("business_question"):
+            parts.append(
+                f"This summary is framed to help answer: {context['business_question']}"
+            )
+    else:
+        parts.append("The clearest story starts with the overall shape of the data.")
+
+    parts.append(
+        f"The analysis covers {stats['row_count']:,} rows across "
+        f"{stats['column_count']} fields."
+    )
     for col, rng in stats.get("date_range", {}).items():
-        parts.append(f"'{col}' spans {rng['from']} to {rng['to']}.")
+        parts.append(f"The time window in '{col}' runs from {rng['from']} to {rng['to']}.")
     for col, s in list(stats.get("numeric", {}).items())[:3]:
         parts.append(
-            f"'{col}' totals {s['sum']:,} with an average of {s['mean']:,} "
-            f"(range {s['min']:,} to {s['max']:,})."
+            f"For '{col}', the typical value is around {s['mean']:,}, "
+            f"with values ranging from {s['min']:,} to {s['max']:,}."
         )
-    for col, top in stats.get("categories", {}).items():
-        if not top:
+    for col, pattern in stats.get("category_patterns", {}).items():
+        if not pattern:
             continue
-        leader, share = next(iter(top.items()))
-        parts.append(f"The most common '{col}' is {leader} ({share} of rows).")
+        leader = pattern["leader"]
+        share = pattern["leader_share_pct"]
+        gap = pattern["leader_gap_pct_points"]
+        if pattern.get("runner_up") is not None:
+            parts.append(
+                f"In '{col}', {leader} is clearly leading at {share}% of rows, "
+                f"{gap} percentage points ahead of {pattern['runner_up']}."
+            )
+        else:
+            parts.append(
+                f"In '{col}', {leader} accounts for {share}% of rows."
+            )
     trend = stats.get("trend")
     if trend:
-        direction = "up" if trend["second_half_vs_first_half_pct"] >= 0 else "down"
-        parts.append(
-            f"'{trend['metric']}' trended {direction} "
-            f"{abs(trend['second_half_vs_first_half_pct'])}% in the later half "
-            f"of the period compared with the earlier half."
+        direction = (
+            "up" if trend["second_half_vs_first_half_pct"] >= 0 else "down"
         )
-    if stats.get("missing_values"):
         parts.append(
-            "Note: some columns contain missing values, which are excluded "
-            "from the charts."
+            f"'{trend['metric']}' moved {direction} by "
+            f"{abs(trend['second_half_vs_first_half_pct'])}% in the later part "
+            f"of the period compared with the earlier part."
         )
+    missing = stats.get("missing_patterns") or {}
+    if missing:
+        top_missing = next(iter(missing.items()))
+        parts.append(
+            f"One caution point is '{top_missing[0]}', where "
+            f"{top_missing[1]['pct']}% of rows are blank."
+        )
+    elif stats.get("missing_values"):
+        parts.append(
+            "Some fields contain missing values, so the visible patterns should "
+            "be read with that in mind."
+        )
+    if context and context.get("additional_notes"):
+        parts.append(f"Context for reading this: {context['additional_notes']}")
     return " ".join(parts)
 
 
