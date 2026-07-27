@@ -17,6 +17,7 @@ The implementation is centered around four modules:
 - `charts.py`: chart-spec generation, validation, and Plotly figure creation
 - `profiling.py`: deterministic pandas-based data preparation and summary stats
 - `ai.py`: optional AI ranking, retitling, and summary narration
+- `views.py`: deterministic filter and query execution used by the assistant
 
 
 ## Stack
@@ -56,6 +57,8 @@ The implementation is centered around four modules:
   - schema commentary
   - chart ranking and retitling
   - plain-language summary generation
+  - dashboard chat intent parsing
+  - chart interpretation text
 
 AI is not used to compute metrics, aggregations, axes, or plotted values.
 
@@ -76,6 +79,8 @@ The dashboard is produced only after the user approves the review step.
 10. The first `DEFAULT_CHART_COUNT` specs are marked visible by default.
 11. `profiling.compute_summary_stats(...)` computes KPI/summary inputs.
 12. `step_dashboard()` renders KPI cards, summary card, and Plotly charts.
+13. The user can then keep editing the dashboard through sidebar controls or
+    the assistant chat without regenerating the whole dashboard.
 
 The actual dashboard render happens in `app.py` when `step == 3`.
 
@@ -110,6 +115,14 @@ Relevant keys:
 - `summary_is_ai`: whether summary text came from AI or fallback logic
 - `custom_kpis`: user-added scorecard specs
 - `custom_chart_count` / `custom_kpi_count`: id counters
+- `types`: approved column-type map used as assistant context
+- `chat_history`: recent assistant transcript
+- `filters`: active global filter specs applied to the whole dashboard
+- `dash_undo`: one-level snapshot for assistant undo
+- `approved_state`: frozen approved dashboard state used by reset
+- `hidden_kpis`: durable list of scorecards hidden by toggle or chat
+- `interpretations`: cached AI chart-interpretation text
+- `interp_hidden`: interpretation cache keys the user has closed
 
 The dashboard does not recompute chart specs on every widget interaction.
 Instead, it persists generated specs in session state and toggles visibility.
@@ -165,6 +178,67 @@ So the dashboard is generated from `df_final + schema_types`, not from the raw
 upload.
 
 
+## Identifier Handling
+
+The dashboard treats row identifiers as a first-class concept.
+
+A row identifier means a column such as `PassengerId`, `user_id`, or
+`order_number` that is unique per row and should not be treated as a measurable
+quantity.
+
+Detection lives in `profiling.is_identifier_column(...)`:
+
+- only integer-valued columns are considered
+- the column must be near-unique across non-null rows
+- naming is not used as the primary signal
+
+`profiling.identifier_columns(...)` exposes that heuristic to the rest of the
+dashboard.
+
+### Why this exists
+
+Summing or averaging identifiers is usually meaningless.
+
+Examples:
+
+- sum of order ids
+- average passenger id
+- median user id
+
+Those numbers are mathematically valid but analytically wrong, so the
+implementation consistently prefers row counts when an identifier is involved.
+
+### Where identifiers are enforced
+
+1. `charts.candidate_charts(...)`
+   - removes identifier columns from the numeric-measure pool
+   - generated line, bar, scatter, and histogram charts therefore do not use
+     identifiers as plotted quantities
+2. `add_chart_form(...)` in `app.py`
+   - excludes identifiers from manual y-axis choices
+3. `charts.coerce_identifier_measure(...)`
+   - rewrites any bar chart that tries to `sum` or `mean` an identifier into a
+     `count` bar
+   - this applies no matter where the spec came from: heuristic generation,
+     manual chart creation, or assistant chat
+4. `add_scorecard_form(...)` in `app.py`
+   - only offers `count` for identifiers or non-numeric columns
+5. `build_custom_kpi(...)`
+   - if a stale scorecard spec still points an additive aggregate at an
+     identifier, it falls back to non-null row count instead of showing a
+     misleading value
+6. `ai.assistant_turn(...)`
+   - receives the identifier set as context
+   - coerces chart requests that sum/average identifiers into counts
+   - coerces identifier scorecards to `count`
+   - converts identifier-based question requests such as total/average into a
+     count query where appropriate
+
+The important design point is that identifier handling is not left to prompt
+quality alone. The assistant is informed about identifiers, but deterministic
+Python backstops still enforce safe behavior.
+
+
 ## Validation Layer
 
 Every chart spec is validated before rendering by `charts.validate_spec(...)`.
@@ -183,6 +257,9 @@ Validation checks:
 
 This is the gate that prevents bad AI output or invalid user-defined chart
 combinations from crashing the renderer.
+
+`charts.validate_spec(...)` checks structural validity only. Identifier safety
+is handled separately by the coercion layer described above.
 
 
 ## AI Role in Charting
@@ -212,6 +289,12 @@ If AI is unavailable or fails:
 
 - the heuristic chart order is used unchanged
 - the first `DEFAULT_CHART_COUNT` charts become visible
+
+The same principle applies elsewhere in the dashboard:
+
+- AI may choose, rename, interpret, or translate user intent
+- deterministic code still computes every metric, filter, aggregation, and
+  chart payload
 
 
 ## Chart Rendering Rules by Type
@@ -399,6 +482,12 @@ aggregations from:
 - `min`
 - `max`
 
+Identifiers are a special case:
+
+- identifier columns can be counted
+- they cannot meaningfully be summed or averaged
+- stale identifier KPI specs fall back to count at render time
+
 ### Summary block
 
 `profiling.compute_summary_stats(...)` produces a deterministic summary payload:
@@ -428,6 +517,9 @@ Supported interactions:
 - toggle generated charts on/off
 - add custom scorecards
 - add custom charts
+- add manual global filters
+- use the assistant to add, modify, hide, filter, reset, undo, or query
+  dashboard elements
 
 Custom charts use the same spec structure as generated charts and still go
 through `charts.validate_spec(...)`.
@@ -438,6 +530,176 @@ If valid:
 - its id is appended to `visible_charts`
 
 So user-added charts and heuristic charts share the same render pipeline.
+
+
+## Chat Assistant
+
+The dashboard has an optional sidebar assistant in `assistant_chat(...)` in
+`app.py`.
+
+It is additive, not foundational:
+
+- if AI is off, the dashboard still works
+- chart toggles, filter controls, and add-chart/add-scorecard forms remain
+  available
+- the assistant is a natural-language layer over existing dashboard actions
+
+### Visibility
+
+The chat panel is shown only when a valid AI key is available.
+
+When visible, the assistant receives:
+
+- approved column types from `current_types(df_full)`
+- the current dashboard layout from `dashboard_config(...)`
+- active global filters from session state
+- recent conversation history
+- identifier column names from `profiling.identifier_columns(df_full)`
+
+### Intent protocol
+
+`ai.assistant_turn(...)` converts one user message into one strict JSON action:
+
+```python
+{"intent": "...", "spec": {...} or None, "message": "..."}
+```
+
+Supported live intents are:
+
+- `create`
+- `modify`
+- `remove`
+- `filter`
+- `undo`
+- `reset`
+- `answer_question`
+- `clarify`
+- `refuse`
+
+The LLM never applies changes directly. `app.py` validates and executes the
+intent afterward.
+
+### Execution path
+
+The assistant flow is:
+
+1. `assistant_chat(...)` collects the user message.
+2. `ai.assistant_turn(...)` returns a validated intent object.
+3. `apply_chat_turn(...)` executes that intent against session state.
+4. For analytical questions, `views.run_query(...)` computes the result.
+5. `views.format_answer(...)` converts that deterministic result into display
+   text.
+
+This keeps the assistant in a planning/translation role, not a computation
+role.
+
+### What the assistant can do
+
+`create`
+
+- add a chart
+- add a scorecard
+
+`modify`
+
+- update an existing chart's type, axes, aggregation, or title
+- scorecards are not modifiable through chat yet
+
+`remove`
+
+- hide a chart
+- hide a scorecard
+
+`filter`
+
+- add a global dashboard filter stored in `st.session_state.filters`
+
+`undo`
+
+- restore a one-level snapshot stored in `dash_undo`
+
+`reset`
+
+- clear all filters
+- or restore the dashboard to the approved post-build state
+
+`answer_question`
+
+- ask factual questions against the current filtered view
+- optionally add extra per-question filters
+- all aggregation runs through `views.py`, not the LLM
+
+### Undo and reset model
+
+Assistant mutations snapshot the current dashboard first via `_dash_snapshot()`.
+
+That snapshot contains:
+
+- `chart_specs`
+- `visible_charts`
+- `custom_kpis`
+- `filters`
+- `hidden_kpis`
+
+`undo` restores exactly that snapshot via `_dash_restore(...)`.
+
+`reset` supports two scopes:
+
+- `{"what": "filters"}` clears active filters only
+- `{"what": "dashboard"}` restores the approved dashboard state and clears
+  chat-made additions and filters
+
+### Filter semantics
+
+Filters created by chat and filters created manually share the same spec shape
+and the same validator in `views.validate_filter(...)`.
+
+Global filters affect:
+
+- KPI cards
+- chart rendering
+- assistant questions
+- chart-interpretation cache keys
+
+Question-specific filters are additive on top of the current global filtered
+view.
+
+### Safety model
+
+The assistant is intentionally boxed in:
+
+- unknown columns are refused
+- hallucinated dashboard ids are discarded
+- invalid chart/filter/query specs are rejected
+- ambiguous references should trigger `clarify`
+- identifier misuse is coerced or refused as described earlier
+
+If the AI is unavailable or returns bad JSON, the app falls back to a safe
+refusal message and the manual controls remain available.
+
+### Current limitations
+
+- only charts can be modified through chat
+- undo is one level deep
+- the assistant cannot define derived columns or forecast values
+- it operates strictly within the approved dataset and current dashboard state
+
+
+## Chart Interpretation
+
+Each rendered chart can optionally be described by AI via `render_interpretation(...)`.
+
+Flow:
+
+1. The user clicks `Interpret`.
+2. `charts.chart_data_summary(...)` computes a deterministic summary payload for
+   that chart under the current filters.
+3. `ai.interpret_chart(...)` turns only that provided payload into 2-3
+   sentences.
+4. The text is cached by `chart spec + active filters`.
+
+This is descriptive only. The AI does not inspect raw rows or compute
+aggregates itself.
 
 
 ## Error Handling and Fallbacks
@@ -459,6 +721,15 @@ AI responses are treated as optional and untrusted:
 - retries are limited
 - hallucinated ids are discarded
 - invalid types or titles do not block the dashboard
+
+### Chat failure
+
+Assistant chat is also fail-safe:
+
+- malformed AI intent output falls back to a refusal response
+- invalid filter/query/chart specs are rechecked in Python
+- impossible requests do not mutate the dashboard state
+- manual controls remain available as a non-AI fallback
 
 ### Chart render failure
 
@@ -549,12 +820,22 @@ More specifically:
 - computes deterministic profile facts
 - applies cleaning and schema transformations
 - computes summary stats for KPI cards and summaries
+- detects identifier columns
 
 ### `ai.py`
 
 - optionally reorders and retitles chart specs
 - optionally writes summary prose
+- optionally parses assistant chat intents
+- optionally writes chart interpretations
 - never computes chart data
+
+### `views.py`
+
+- validates assistant-created filter specs
+- applies global and per-question filters
+- executes deterministic grouped queries
+- formats computed answers for chat
 
 
 ## Recommended Extension Points
@@ -572,8 +853,11 @@ points are:
    - enrich KPI and summary inputs
 5. `add_chart_form(...)` in `app.py`
    - expose more chart controls to the user
+6. `ai.assistant_turn(...)` + `apply_chat_turn(...)`
+   - expand the assistant's intent vocabulary safely
+7. `views.run_query(...)`
+   - support richer deterministic question types
 
 The main architectural rule worth keeping is the current one:
 
 `pandas computes, AI communicates`.
-
