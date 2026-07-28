@@ -181,7 +181,7 @@ def build_summary_text(
     stats: dict, context: dict | None = None
 ) -> tuple[str, bool]:
     """Generate one summary from deterministic stats plus optional context."""
-    summary = ai.business_summary(API_KEY, stats, context=context)
+    summary = ai.business_summary(AI_SETTINGS, stats, context=context)
     return (summary or ai.fallback_summary(stats, context=context), summary is not None)
 
 
@@ -689,26 +689,6 @@ def step_upload() -> None:
     with st.expander("🔗 Add another table (optional)", expanded=merging):
         render_merge_form(df)
 
-        if st.button("Continue to review →", type="primary",
-                     use_container_width=True):
-            try:
-                with st.spinner("Analyzing your data…"):
-                    profile = profiling.profile_dataframe(df)
-                    ai_review = ai.review_schema(AI_SETTINGS, profile)
-                    schema_editor = build_schema_editor(profile, ai_review)
-                    candidates = prepare_cleaning_candidates(df, profile)
-            except Exception:
-                st.error(
-                    "Something went wrong analyzing your data. Try again, "
-                    "or start over with a different file."
-                )
-                return
-            st.session_state.profile = profile
-            st.session_state.ai_review = ai_review
-            st.session_state.schema_editor = schema_editor
-            st.session_state.cleaning_candidates = candidates
-            st.session_state.step = 2
-            st.rerun()
     with st.container(border=True):
         st.markdown("**Add context for the summary**")
         render_context_editor()
@@ -721,7 +701,7 @@ def step_upload() -> None:
                 try:
                     with st.spinner("Analyzing your data…"):
                         profile = profiling.profile_dataframe(df)
-                        ai_review = ai.review_schema(API_KEY, profile)
+                        ai_review = ai.review_schema(AI_SETTINGS, profile)
                         schema_editor = build_schema_editor(profile, ai_review)
                         candidates = prepare_cleaning_candidates(df, profile)
                 except Exception:
@@ -1265,7 +1245,7 @@ def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
             st.rerun()
         with st.spinner("Reading the chart…"):
             data = charts.chart_data_summary(df, spec)
-            text = ai.interpret_chart(API_KEY, spec["title"], data,
+            text = ai.interpret_chart(AI_SETTINGS, spec["title"], data,
                                       context=context)
         if text:
             st.session_state.interpretations[cache_key] = text

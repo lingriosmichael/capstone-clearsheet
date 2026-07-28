@@ -276,15 +276,15 @@ _SUMMARY_SYSTEM = (
 
 
 def business_summary(
-    api_key: str | None, stats: dict, context: dict | None = None
+    settings: AISettings, stats: dict, context: dict | None = None
 ) -> str | None:
-    if not is_available(api_key):
+    if not settings.available:
         return None
     payload = {
         "summary_stats": stats,
         "dataset_context": context or None,
     }
-    text = _chat(api_key, _SUMMARY_SYSTEM, json.dumps(payload))
+    text = _chat(settings, _SUMMARY_SYSTEM, json.dumps(payload))
     return text.strip() if text else None
 
 
@@ -786,19 +786,19 @@ _INTERPRET_SYSTEM_WITH_CONTEXT = (
 
 
 def interpret_chart(
-    api_key: str | None, title: str, data: dict, context: dict | None = None
+    settings: AISettings, title: str, data: dict, context: dict | None = None
 ) -> str | None:
     """2-3 sentence description of a chart's aggregates, or None on failure.
 
     Without context: purely descriptive. With context: explains why the
     chart matters for the user's stated business question/focus.
     """
-    if not is_available(api_key) or not data:
+    if not settings.available or not data:
         return None
     if context:
         payload = {"title": title, "data": data, "dataset_context": context}
-        text = _chat(api_key, _INTERPRET_SYSTEM_WITH_CONTEXT, json.dumps(payload))
+        text = _chat(settings, _INTERPRET_SYSTEM_WITH_CONTEXT, json.dumps(payload))
     else:
         payload = {"title": title, "data": data}
-        text = _chat(api_key, _INTERPRET_SYSTEM, json.dumps(payload))
+        text = _chat(settings, _INTERPRET_SYSTEM, json.dumps(payload))
     return text.strip()[:600] if text else None
