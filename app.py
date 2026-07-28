@@ -46,6 +46,12 @@ DEFAULTS = {
     "summary_text": "",
     "stats": None,
     "summary_is_ai": False,
+    "context_dataset_about": "",  # what the dataset represents
+    "context_focus": "",     # what the narrative should emphasize
+    "context_business_question": "",  # what business question to help answer
+    "dataset_context": "",   # optional extra notes for the summary
+    "summary_context_applied": "",  # context last used for the stored summary
+    "summary_cache": {},     # cached summaries keyed by filters + context
     "custom_chart_count": 0,
     "custom_kpis": [],       # user-added scorecard specs
     "custom_kpi_count": 0,
@@ -58,20 +64,18 @@ DEFAULTS = {
     "interp_hidden": [],     # cache keys the user closed (reopen is free)
     "hidden_kpis": [],       # scorecard ids hidden by toggle or chat (durable)
     "is_sample_demo": None,  # label of the sample file in use, or None for a real upload
-    # --- Merge Tables (optional detour off Upload) ---
-    "show_merge": False,        # whether Upload is currently showing the merge panel
+    # --- Merge Tables (optional, inline within Upload) ---
+    "show_merge": False,        # whether the merge panel is currently active
     "df_right": None,           # second uploaded DataFrame, pre-merge
     "merge_file_hash": None,
     "merge_key_suggestions": [],
     "merge_join_type": "inner",
-    "merge_stats": None,        # last computed merge.merge_frames() stats
-    "merge_preview_df": None,   # merged frame, pending user confirmation
     "_primary_upload_size": 0,  # bytes, for the combined-size check
 }
 
-# Widget keys used only inside step_merge_panel(). Kept as an explicit list
+# Widget keys used only inside render_merge_form(). Kept as an explicit list
 # (rather than a session-state scan) so _clear_merge_state can delete them —
-# must be kept in sync with the key= args used in step_merge_panel below.
+# must be kept in sync with the key= args used in render_merge_form below.
 MERGE_WIDGET_KEYS = [
     "merge_uploader",
     "merge_sheet_select",       # f"{key_prefix}_sheet_select" for key_prefix="merge"
@@ -79,6 +83,10 @@ MERGE_WIDGET_KEYS = [
     "merge_right_key_widget",
     "merge_join_type_widget",
 ]
+
+# Shared layout for upload dropzones so the primary and merge upload boxes
+# stay visually consistent even though one lives inside an expander.
+UPLOAD_BOX_COLUMNS = [1, 2, 1]
 
 
 def init_state() -> None:
@@ -116,6 +124,82 @@ st.session_state.setdefault("view", "landing")  # "landing" | "app"
 AI_PROVIDER = get_ai_provider()
 AI_SETTINGS = ai.AISettings(api_key=get_api_key(AI_PROVIDER), provider=AI_PROVIDER)
 AI_ON = AI_SETTINGS.available
+
+
+def current_summary_context() -> dict | None:
+    """Structured narrative context for the plain-language summary."""
+    context = {
+        "dataset_about": (st.session_state.context_dataset_about or "").strip(),
+        "focus": (st.session_state.context_focus or "").strip(),
+        "business_question": (
+            st.session_state.context_business_question or ""
+        ).strip(),
+        "additional_notes": (st.session_state.dataset_context or "").strip(),
+    }
+    return {k: v for k, v in context.items() if v} or None
+
+
+def summary_context_signature(context: dict | None = None) -> str:
+    return json.dumps(context or {}, sort_keys=True, default=str)
+
+
+def render_context_editor() -> None:
+    st.caption(
+        "The summary is always written for a non-technical audience. Add "
+        "business context so it can tell a clearer story."
+    )
+    left, right = st.columns(2)
+    with left:
+        st.text_input(
+            "What is this dataset about?",
+            key="context_dataset_about",
+            placeholder="Example: Ecommerce orders for our DACH online shop",
+        )
+        st.text_input(
+            "What business question should this help answer?",
+            key="context_business_question",
+            placeholder="Example: Where are returns creating the biggest operational pressure?",
+        )
+    with right:
+        st.text_input(
+            "What should the summary focus on?",
+            key="context_focus",
+            placeholder="Example: Return risk, channel mix, and the patterns that matter most",
+        )
+    st.text_area(
+        "Additional notes (optional)",
+        key="dataset_context",
+        height=110,
+        placeholder=(
+            "Example: Keep it narrative, not technical. Lead with the main "
+            "takeaway, then explain what stands out and why it matters."
+        ),
+    )
+
+
+def build_summary_text(
+    stats: dict, context: dict | None = None
+) -> tuple[str, bool]:
+    """Generate one summary from deterministic stats plus optional context."""
+    summary = ai.business_summary(API_KEY, stats, context=context)
+    return (summary or ai.fallback_summary(stats, context=context), summary is not None)
+
+
+def store_base_summary(stats: dict) -> None:
+    """Refresh the full-dataset narrative stored in session state."""
+    context = current_summary_context()
+    text, is_ai = build_summary_text(stats, context)
+    st.session_state.summary_text = text
+    st.session_state.summary_is_ai = is_ai
+    st.session_state.summary_context_applied = summary_context_signature(context)
+
+
+def filtered_summary_key(filters: list[dict], context: dict | None) -> str:
+    return json.dumps(
+        {"filters": filters, "context": context or {}},
+        sort_keys=True,
+        default=str,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -566,10 +650,6 @@ def render_semantic_merge_group(candidates: list[dict]) -> None:
 
 
 def step_upload() -> None:
-    if st.session_state.show_merge:
-        step_merge_panel()
-        return
-
     st.markdown(theme.stepper(1), unsafe_allow_html=True)
     st.markdown(
         theme.page_header(
@@ -579,7 +659,7 @@ def step_upload() -> None:
         unsafe_allow_html=True,
     )
 
-    _, center, _ = st.columns([1, 2, 1])
+    _, center, _ = st.columns(UPLOAD_BOX_COLUMNS)
 
     with center:
         if st.session_state.df_raw is None:
@@ -591,17 +671,23 @@ def step_upload() -> None:
                 if df is not None:
                     st.session_state.df_raw = df
                     st.session_state._primary_upload_size = uploaded.size
+                    st.session_state.is_sample_demo = None
 
         if st.session_state.df_raw is None:
             return
 
-        df = st.session_state.df_raw
+    df = st.session_state.df_raw
+    merging = st.session_state.show_merge or st.session_state.df_right is not None
+
+    # While a second table is being merged in, its preview (inside the
+    # expander below) is the one table worth looking at — showing this one
+    # too just doubles up the page for no reason.
+    if not merging:
         st.success(f"Loaded **{len(df):,} rows × {len(df.columns)} columns**.")
         st.dataframe(df.head(config.MAX_SHEET_PREVIEW), use_container_width=True)
 
-        if st.button("🔗 Add another table", use_container_width=True):
-            st.session_state.show_merge = True
-            st.rerun()
+    with st.expander("🔗 Add another table (optional)", expanded=merging):
+        render_merge_form(df)
 
         if st.button("Continue to review →", type="primary",
                      use_container_width=True):
@@ -623,43 +709,64 @@ def step_upload() -> None:
             st.session_state.cleaning_candidates = candidates
             st.session_state.step = 2
             st.rerun()
+    with st.container(border=True):
+        st.markdown("**Add context for the summary**")
+        render_context_editor()
+
+    if not merging:
+        btn_col, _ = st.columns([1, 3])
+        with btn_col:
+            if st.button("Continue to review →", type="primary",
+                         use_container_width=True):
+                try:
+                    with st.spinner("Analyzing your data…"):
+                        profile = profiling.profile_dataframe(df)
+                        ai_review = ai.review_schema(API_KEY, profile)
+                        schema_editor = build_schema_editor(profile, ai_review)
+                        candidates = prepare_cleaning_candidates(df, profile)
+                except Exception:
+                    st.error(
+                        "Something went wrong analyzing your data. Try again, "
+                        "or start over with a different file."
+                    )
+                    return
+                st.session_state.profile = profile
+                st.session_state.ai_review = ai_review
+                st.session_state.schema_editor = schema_editor
+                st.session_state.cleaning_candidates = candidates
+                st.session_state.step = 2
+                st.rerun()
 
 
 # --------------------------------------------------------------------------- #
-# STEP 1 (detour) — Merge in a second table
+# STEP 1 (inline) — Merge in a second table
 # --------------------------------------------------------------------------- #
 def _clear_merge_state() -> None:
     st.session_state.show_merge = False
     st.session_state.df_right = None
     st.session_state.merge_file_hash = None
     st.session_state.merge_key_suggestions = []
-    st.session_state.merge_stats = None
-    st.session_state.merge_preview_df = None
     for k in MERGE_WIDGET_KEYS:
         if k in st.session_state:
             del st.session_state[k]
 
 
-def step_merge_panel() -> None:
-    st.markdown(theme.stepper(1), unsafe_allow_html=True)
-    st.markdown(
-        theme.page_header(
-            "Optional", "Merge in another table",
-            "Bring in a second file and join it to your working data on a "
-            "shared column.",
-        ),
-        unsafe_allow_html=True,
+def render_merge_form(df_left: pd.DataFrame) -> None:
+    st.caption(
+        "Bring in a second file and join it to your working data on a "
+        "shared column."
     )
 
-    if st.button("← Cancel and return to upload"):
-        _clear_merge_state()
-        st.rerun()
+    if st.session_state.df_right is not None:
+        if st.button("✕ Remove second table"):
+            _clear_merge_state()
+            st.rerun()
 
-    df_left = st.session_state.df_raw
-
-    uploaded = st.file_uploader(
-        "Second file to merge in", type=["csv", "xlsx"], key="merge_uploader"
-    )
+    _, center, _ = st.columns(UPLOAD_BOX_COLUMNS)
+    with center:
+        uploaded = st.file_uploader(
+            "Second file to merge in", type=["csv", "xlsx"], key="merge_uploader"
+        )
     if uploaded is None:
         return
 
@@ -675,13 +782,13 @@ def step_merge_panel() -> None:
     df_right = read_upload(uploaded, key_prefix="merge")
     if df_right is None:
         return
+    st.session_state.show_merge = True
     st.session_state.df_right = df_right
 
     st.success(
         f"Loaded second table: **{len(df_right):,} rows × "
         f"{len(df_right.columns)} columns**."
     )
-    st.dataframe(df_right.head(config.MAX_SHEET_PREVIEW), use_container_width=True)
 
     suggestions = merge.suggest_join_keys(df_left, df_right)
     st.session_state.merge_key_suggestions = suggestions
@@ -704,7 +811,9 @@ def step_merge_panel() -> None:
         )
 
     if suggestions:
-        with st.expander("Why these columns?"):
+        # st.popover (not st.expander — expanders can't nest inside the
+        # outer "Add another table" expander this form now lives in).
+        with st.popover("Why these columns?"):
             for s in suggestions:
                 tag = ("exact name match" if s["exact_name_match"]
                        else f"{s['overlap_pct']:.0%} value overlap")
@@ -717,83 +826,68 @@ def step_merge_panel() -> None:
              "working data, filling unmatched columns with blanks.",
     )
 
-    if st.button("Preview merge", type="primary"):
-        with st.spinner("Merging tables…"):
-            try:
-                merged, stats = merge.merge_frames(
-                    df_left, df_right, left_key, right_key, join_type
-                )
-            except pd.errors.MergeError:
-                st.error(
-                    "We couldn't merge these tables — the key columns you "
-                    "picked don't look compatible. Try a different pair."
-                )
-                return
-            except Exception:
-                st.error(
-                    "Something went wrong while merging these tables. Try "
-                    "different key columns, or a different join type."
-                )
-                return
-            st.session_state.merge_preview_df = merged
-            st.session_state.merge_stats = stats
-
-    stats = st.session_state.merge_stats
-    if stats is not None:
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            st.markdown(theme.kpi_card("Rows (yours)", f"{stats['rows_left']:,}"),
-                        unsafe_allow_html=True)
-        with c2:
-            st.markdown(theme.kpi_card("Rows (new table)", f"{stats['rows_right']:,}"),
-                        unsafe_allow_html=True)
-        with c3:
-            st.markdown(theme.kpi_card("Rows matched", f"{stats['rows_matched']:,}"),
-                        unsafe_allow_html=True)
-        with c4:
-            st.markdown(theme.kpi_card("Rows unmatched", f"{stats['rows_unmatched']:,}"),
-                        unsafe_allow_html=True)
-
-        if stats["grew"]:
-            st.warning(
-                "This merge increased your row count — one or more keys "
-                "matched multiple times on the other side (a many-to-many "
-                "join). Double-check your key choice."
+    # Merged live, on every rerun of this form — the point is to always show
+    # what confirming right now would produce, not a stale snapshot from the
+    # last time a button was clicked.
+    with st.spinner("Merging tables…"):
+        try:
+            merged, stats = merge.merge_frames(
+                df_left, df_right, left_key, right_key, join_type
             )
-        if stats["dtype_coerced"]:
-            st.warning(
-                "The key columns had different data types (e.g. text vs "
-                "number) and were converted to match before merging. Review "
-                "the preview below for accuracy."
+        except pd.errors.MergeError:
+            st.error(
+                "We couldn't merge these tables — the key columns you "
+                "picked don't look compatible. Try a different pair."
             )
+            return
+        except Exception:
+            st.error(
+                "Something went wrong while merging these tables. Try "
+                "different key columns, or a different join type."
+            )
+            return
 
-        st.dataframe(
-            st.session_state.merge_preview_df.head(20), use_container_width=True
+    st.markdown(f"**Merged preview** — {len(merged.columns)} columns")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.markdown(theme.kpi_card("Rows (yours)", f"{stats['rows_left']:,}"),
+                    unsafe_allow_html=True)
+    with c2:
+        st.markdown(theme.kpi_card("Rows (new table)", f"{stats['rows_right']:,}"),
+                    unsafe_allow_html=True)
+    with c3:
+        st.markdown(theme.kpi_card("Rows matched", f"{stats['rows_matched']:,}"),
+                    unsafe_allow_html=True)
+    with c4:
+        st.markdown(theme.kpi_card("Rows unmatched", f"{stats['rows_unmatched']:,}"),
+                    unsafe_allow_html=True)
+
+    if stats["grew"]:
+        st.warning(
+            "This merge increased your row count — one or more keys "
+            "matched multiple times on the other side (a many-to-many "
+            "join). Double-check your key choice."
+        )
+    if stats["dtype_coerced"]:
+        st.warning(
+            "The key columns had different data types (e.g. text vs "
+            "number) and were converted to match before merging. Review "
+            "the preview below for accuracy."
         )
 
-        stale = (
-            left_key != stats["left_key"]
-            or right_key != stats["right_key"]
-            or join_type != stats["how"]
+    st.dataframe(merged.head(config.MAX_SHEET_PREVIEW), use_container_width=True)
+
+    if stats["rows_result"] == 0:
+        st.warning(
+            "This merge matched 0 rows — confirming now would give you an "
+            "empty result. Double-check your key columns first."
         )
-        if stale:
-            st.info(
-                "You changed the key columns or join type since this preview "
-                "was made — click **Preview merge** again to update it before "
-                "confirming."
-            )
-        else:
-            if stats["rows_result"] == 0:
-                st.warning(
-                    "This merge matched 0 rows — confirming now would give "
-                    "you an empty result. Double-check your key columns first."
-                )
-            if st.button("Confirm merge and continue →", type="primary",
-                         use_container_width=True):
-                st.session_state.df_raw = st.session_state.merge_preview_df
-                st.session_state.is_sample_demo = None
-                _clear_merge_state()
-                st.rerun()
+
+    if st.button("Confirm merge", type="primary", use_container_width=True):
+        st.session_state.df_raw = merged
+        st.session_state.is_sample_demo = None
+        _clear_merge_state()
+        st.rerun()
 
 
 # --------------------------------------------------------------------------- #
@@ -814,6 +908,13 @@ def step_review() -> None:
     review = st.session_state.ai_review
     if review and review.get("overview"):
         st.info(f"🤖 {review['overview']}")
+
+    with st.expander("📝 Dataset context", expanded=bool(current_summary_context())):
+        st.caption(
+            "This context frames the plain-language narrative, but never "
+            "changes the underlying data."
+        )
+        render_context_editor()
 
     issues = st.session_state.profile["issues"]
     if issues:
@@ -933,6 +1034,8 @@ def step_review() -> None:
                 st.session_state.summary_text = summary or ai.fallback_summary(
                     stats
                 )
+                st.session_state.summary_cache = {}
+                store_base_summary(stats)
 
                 st.session_state.df_final = df_final
                 st.session_state.chart_specs = specs
@@ -1130,12 +1233,13 @@ def apply_chat_turn(df_full: pd.DataFrame, df_view: pd.DataFrame,
 
 def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
     """On-demand AI description under a chart. Cached per chart + filter
-    state so re-clicks are free and the text can't outlive the view it
-    describes. Closable; reopening a closed one comes from the cache.
-    Hidden entirely without an API key."""
+    state + dataset context so re-clicks are free and the text can't
+    outlive the view or context it describes. Closable; reopening a closed
+    one comes from the cache. Hidden entirely without an API key."""
     if not AI_ON:
         return
-    cache_key = json.dumps([spec, st.session_state.filters],
+    context = current_summary_context()
+    cache_key = json.dumps([spec, st.session_state.filters, context],
                            sort_keys=True, default=str)
     cached = st.session_state.interpretations.get(cache_key)
     hidden = cache_key in st.session_state.interp_hidden
@@ -1161,7 +1265,8 @@ def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
             st.rerun()
         with st.spinner("Reading the chart…"):
             data = charts.chart_data_summary(df, spec)
-            text = ai.interpret_chart(AI_SETTINGS, spec["title"], data)
+            text = ai.interpret_chart(API_KEY, spec["title"], data,
+                                      context=context)
         if text:
             st.session_state.interpretations[cache_key] = text
             st.rerun()
@@ -1203,27 +1308,30 @@ def assistant_chat(df_full: pd.DataFrame, df_view: pd.DataFrame,
             AI_SETTINGS, text, current_types(df_full),
             dashboard_config(kpis, specs),
             st.session_state.filters, history[:-1],
+            identifiers=profiling.identifier_columns(df_full),
         )
     reply = apply_chat_turn(df_full, df_view, turn)
     history.append({"role": "assistant", "content": reply})
     st.rerun()
 
 
-KPI_AGGS = {"sum": pd.Series.sum, "average": pd.Series.mean,
-            "median": pd.Series.median, "min": pd.Series.min,
-            "max": pd.Series.max}
+KPI_AGGS = {"count": lambda s: s.notna().sum(), "sum": pd.Series.sum,
+            "average": pd.Series.mean, "median": pd.Series.median,
+            "min": pd.Series.min, "max": pd.Series.max}
 
 
 def add_scorecard_form(df: pd.DataFrame) -> None:
     """Inline form (inside the Edit dashboard expander): add one scorecard."""
     st.markdown("**➕ Add a scorecard**")
-    numeric_cols = [c for c in df.columns
-                    if pd.api.types.is_numeric_dtype(df[c])]
-    if not numeric_cols:
-        st.info("Scorecards need a numeric column — this data has none.")
-        return
-    col = st.selectbox("Column", numeric_cols, key="add_kpi_col")
-    agg = st.selectbox("Value", sorted(KPI_AGGS), key="add_kpi_agg")
+    ids = profiling.identifier_columns(df)
+    col = st.selectbox("Column", list(df.columns), key="add_kpi_col")
+    # Sum/average/etc. only make sense for a real numeric measure. Identifiers
+    # and non-numeric columns can only be counted.
+    if pd.api.types.is_numeric_dtype(df[col]) and col not in ids:
+        agg_choices = sorted(KPI_AGGS)
+    else:
+        agg_choices = ["count"]
+    agg = st.selectbox("Value", agg_choices, key="add_kpi_agg")
     label = st.text_input("Label (optional)", key="add_kpi_label",
                           placeholder="e.g. Best order")
     if st.button("Add to dashboard", use_container_width=True,
@@ -1241,7 +1349,28 @@ def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
     """Render a user-added scorecard spec; pandas computes the value."""
     if spec["column"] not in df.columns:
         return None
-    series = pd.to_numeric(df[spec["column"]], errors="coerce")
+    col = df[spec["column"]]
+    # Count works on any column (including identifiers) and counts non-null
+    # records — computed on the raw column, not a numeric coercion.
+    if spec["agg"] == "count":
+        value_str = theme.compact(float(col.notna().sum()))
+        return {
+            "id": spec["id"], "label": spec["label"],
+            "html": theme.kpi_card(spec["label"], value_str,
+                                   "count of records", "flat", "rows"),
+        }
+    # Backstop: a stale spec may still point an additive aggregate at an
+    # identifier. Summing/averaging an ID is meaningless, so fall back to a
+    # non-null record count instead of a misleading number.
+    if (spec["agg"] in ("sum", "average", "median")
+            and profiling.is_identifier_column(col)):
+        value_str = theme.compact(float(col.notna().sum()))
+        return {
+            "id": spec["id"], "label": spec["label"],
+            "html": theme.kpi_card(spec["label"], value_str,
+                                   "count of records", "flat", "rows"),
+        }
+    series = pd.to_numeric(col, errors="coerce")
     value = KPI_AGGS[spec["agg"]](series)
     value_str = "—" if pd.isna(value) else theme.compact(float(value))
     icon = "sum" if spec["agg"] == "sum" else "avg"
@@ -1255,11 +1384,15 @@ def build_custom_kpi(df: pd.DataFrame, spec: dict) -> dict | None:
 def add_chart_form(df: pd.DataFrame) -> None:
     """Inline form (inside the Edit dashboard expander): add one chart."""
     st.markdown("**➕ Add a chart**")
+    ids = profiling.identifier_columns(df)
     kind = st.selectbox("Chart type", sorted(charts.VALID_CHART_TYPES))
     x = st.selectbox("X axis", list(df.columns), key="add_x")
     y = agg = None
     if kind in ("line", "bar", "scatter"):
-        y = st.selectbox("Y axis", list(df.columns), key="add_y")
+        # Identifiers aren't measurable quantities, so keep them out of the
+        # y-axis (the summed/plotted value).
+        y_choices = [c for c in df.columns if c not in ids]
+        y = st.selectbox("Y axis", y_choices, key="add_y")
     if kind in ("line", "bar"):
         agg = st.selectbox("Aggregation", sorted(charts.VALID_AGGS))
     if st.button("Add to dashboard", use_container_width=True):
@@ -1413,12 +1546,53 @@ def step_dashboard() -> None:
             with col:
                 st.markdown(kpi["html"], unsafe_allow_html=True)
 
+    with st.expander("📝 Dataset context", expanded=False):
+        st.caption(
+            "Update the business context behind the narrative. Refresh to "
+            "apply changes to the saved full-dataset summary."
+        )
+        render_context_editor()
+        if (
+            not active
+            and summary_context_signature(current_summary_context())
+            != (st.session_state.summary_context_applied or "")
+        ):
+            st.warning(
+                "The context has changed. Refresh the narrative to apply it to "
+                "the stored dashboard summary."
+            )
+            if st.button("Refresh narrative with this context",
+                         use_container_width=True):
+                st.session_state.summary_cache = {}
+                store_base_summary(
+                    st.session_state.stats
+                    or {"row_count": len(df_full), "column_count": len(df_full.columns)}
+                )
+                st.rerun()
+
     # --- "In plain language" summary card ---
     if active:
-        summary_text = (ai.fallback_summary(view_stats) if not df.empty
-                        else "No rows match the active filters.")
-        st.markdown(theme.summary_card(summary_text, False),
-                    unsafe_allow_html=True)
+        if df.empty:
+            st.markdown(
+                theme.summary_card("No rows match the active filters.", False),
+                unsafe_allow_html=True,
+            )
+        else:
+            context = current_summary_context()
+            cache_key = filtered_summary_key(
+                active, context
+            )
+            cached = st.session_state.summary_cache.get(cache_key)
+            if cached is None:
+                text, is_ai = build_summary_text(
+                    view_stats, context
+                )
+                cached = {"text": text, "is_ai": is_ai}
+                st.session_state.summary_cache[cache_key] = cached
+            st.markdown(
+                theme.summary_card(cached["text"], cached["is_ai"]),
+                unsafe_allow_html=True,
+            )
         st.caption("Summary recomputed for the filtered view.")
     else:
         st.markdown(
@@ -1426,6 +1600,8 @@ def step_dashboard() -> None:
                                st.session_state.summary_is_ai),
             unsafe_allow_html=True,
         )
+        if st.session_state.summary_context_applied:
+            st.caption("Narrative framed using your dataset context.")
         if not st.session_state.summary_is_ai and AI_ON is False:
             st.caption("Add a Groq API key to get a richer, AI-written summary.")
 

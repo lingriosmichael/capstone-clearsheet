@@ -16,6 +16,7 @@ import plotly.graph_objects as go
 import plotly.io as pio
 
 from config import MAX_BAR_CATEGORIES, MAX_CANDIDATE_CHARTS
+from profiling import identifier_columns, is_identifier_column
 from theme import PALETTE
 
 VALID_CHART_TYPES = {"line", "bar", "scatter", "histogram"}
@@ -52,13 +53,21 @@ def candidate_charts(df: pd.DataFrame, types: dict[str, str]) -> list[dict]:
     """Build chart specs from the approved schema using simple rules:
 
     date + numeric     -> line (trend over time)
+    category           -> bar (count of rows per group)
     category + numeric -> bar (comparison across groups)
     numeric + numeric  -> scatter (relationship)
     single numeric     -> histogram (distribution)
+
+    Row-identifier columns (e.g. PassengerId) are integer and unique per row;
+    summing them is meaningless, so they are excluded from the numeric measures
+    and never charted as a quantity.
     """
     date_cols = [c for c, t in types.items() if t == "date" and c in df.columns]
     num_cols = [c for c, t in types.items() if t == "number" and c in df.columns]
     cat_cols = [c for c, t in types.items() if t == "category" and c in df.columns]
+
+    # Keep identifiers out of the pool of things we sum / average / plot.
+    num_cols = [c for c in num_cols if c not in identifier_columns(df, num_cols)]
 
     specs: list[dict] = []
 
@@ -68,6 +77,14 @@ def candidate_charts(df: pd.DataFrame, types: dict[str, str]) -> list[dict]:
                 {"type": "line", "x": d, "y": n, "agg": "sum",
                  "title": f"{n} over time"}
             )
+
+    # Count of rows per category — the natural "how many in each group" chart
+    # (and the correct answer for things like passengers per gender).
+    for c in cat_cols[:2]:
+        specs.append(
+            {"type": "bar", "x": c, "y": None, "agg": "count",
+             "title": f"Count by {c}"}
+        )
 
     for c in cat_cols[:2]:
         for n in num_cols[:2]:
@@ -100,10 +117,38 @@ def spec_subtitle(spec: dict) -> str:
     if kind == "line":
         return f"{(agg or 'sum').capitalize()} of {y} per period"
     if kind == "bar":
+        if agg == "count":
+            return f"Number of rows in each {x}"
         return f"{(agg or 'sum').capitalize()} of {y} by {x}"
     if kind == "scatter":
         return f"Each point is one row · {y} against {x}"
     return f"How values of {x} are distributed"
+
+
+# --------------------------------------------------------------------------- #
+# Enforcement gate — every rendered/interpreted spec passes through here
+# --------------------------------------------------------------------------- #
+def coerce_identifier_measure(spec: dict, df: pd.DataFrame) -> dict:
+    """Guard against summing or averaging a row identifier, wherever the spec
+    came from — the auto heuristic, the manual "Add a chart" form, or the chat
+    assistant. If a bar tries to sum/average an ID column, rewrite it to a plain
+    row count (the only meaningful aggregate for an identifier). Any other spec
+    is returned unchanged.
+
+    Centralising it here means no individual caller has to remember the check:
+    build_figure and chart_data_summary both run every spec through it.
+    """
+    if not isinstance(spec, dict) or spec.get("type") != "bar":
+        return spec
+    y, agg = spec.get("y"), spec.get("agg")
+    if agg in ("sum", "mean") and y in df.columns and is_identifier_column(df[y]):
+        fixed = dict(spec)
+        fixed["y"] = None
+        fixed["agg"] = "count"
+        if spec.get("x"):
+            fixed["title"] = f"Count by {spec['x']}"
+        return fixed
+    return spec
 
 
 # --------------------------------------------------------------------------- #
@@ -118,7 +163,10 @@ def validate_spec(spec: dict, df: pd.DataFrame) -> bool:
     x, y, agg = spec.get("x"), spec.get("y"), spec.get("agg")
     if x not in df.columns:
         return False
-    if spec["type"] in ("line", "bar", "scatter"):
+    # Count bars aggregate rows, so they need no y column; every other
+    # line/bar/scatter does.
+    is_count_bar = spec["type"] == "bar" and agg == "count"
+    if spec["type"] in ("line", "bar", "scatter") and not is_count_bar:
         if y not in df.columns:
             return False
     if spec["type"] in ("line", "bar") and agg not in VALID_AGGS:
@@ -132,6 +180,7 @@ def validate_spec(spec: dict, df: pd.DataFrame) -> bool:
 def build_figure(df: pd.DataFrame, spec: dict):
     """Render a validated spec into a themed Plotly figure (title lives in
     the surrounding card, not in the figure)."""
+    spec = coerce_identifier_measure(spec, df)
     kind, x, y, agg = spec["type"], spec.get("x"), spec.get("y"), spec.get("agg")
 
     if kind == "line":
@@ -156,13 +205,20 @@ def build_figure(df: pd.DataFrame, spec: dict):
         fig.update_layout(hovermode="x unified")
 
     elif kind == "bar":
-        data = df[[x, y]].dropna()
-        grouped = getattr(data.groupby(x)[y], agg)()
+        if agg == "count":
+            grouped = df[x].dropna().value_counts()
+            value_label = "count"
+        else:
+            data = df[[x, y]].dropna()
+            grouped = getattr(data.groupby(x)[y], agg)()
+            value_label = y
         grouped = grouped.sort_values(ascending=False).head(MAX_BAR_CATEGORIES)
         # Horizontal, largest on top (plotly h-bars draw bottom-up)
         grouped = grouped.sort_values(ascending=True)
-        fig = px.bar(grouped.reset_index(), x=y, y=x, orientation="h",
-                     text=y)
+        plot_df = grouped.rename("__value__").reset_index()
+        plot_df.columns = [x, value_label]
+        fig = px.bar(plot_df, x=value_label, y=x, orientation="h",
+                     text=value_label)
         fig.update_traces(marker_color=PALETTE["green_deep"],
                           marker_line_width=0, width=0.55,
                           texttemplate="%{x:~s}", textposition="outside",
@@ -205,6 +261,7 @@ def chart_data_summary(df: pd.DataFrame, spec: dict) -> dict | None:
     """
     if not validate_spec(spec, df):
         return None
+    spec = coerce_identifier_measure(spec, df)
     kind, x, y, agg = spec["type"], spec.get("x"), spec.get("y"), spec.get("agg")
 
     if kind == "line":
@@ -229,11 +286,16 @@ def chart_data_summary(df: pd.DataFrame, spec: dict) -> dict | None:
                 "low": (str(series.idxmin().date()), round(float(series.min()), 2))}
 
     if kind == "bar":
-        data = df[[x, y]].dropna()
-        grouped = getattr(data.groupby(x)[y], agg)()
+        if agg == "count":
+            grouped = df[x].dropna().value_counts()
+            metric = "row count"
+        else:
+            data = df[[x, y]].dropna()
+            grouped = getattr(data.groupby(x)[y], agg)()
+            metric = y
         grouped = grouped.sort_values(ascending=False).head(MAX_BAR_CATEGORIES)
         total = float(grouped.sum()) or 1.0
-        return {"chart": "bar", "metric": y, "by": x, "aggregation": agg,
+        return {"chart": "bar", "metric": metric, "by": x, "aggregation": agg,
                 "categories": [
                     {"name": str(k), "value": round(float(v), 2),
                      "share_pct": round(100 * float(v) / total, 1)}

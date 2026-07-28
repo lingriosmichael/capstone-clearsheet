@@ -255,19 +255,36 @@ def rank_charts(
 # 3) Business summary — narrate pandas-computed stats
 # --------------------------------------------------------------------------- #
 _SUMMARY_SYSTEM = (
-    "You are a friendly business analyst. You receive statistics that were "
-    "computed programmatically from the user's data. Write a 120-180 word "
-    "plain-language summary of the key takeaways for a non-technical manager: "
-    "trends, standouts, and anything worth attention. Use ONLY the numbers "
-    "provided — never invent or extrapolate figures. No headings, no bullet "
-    "points, no markdown; just warm, clear prose."
+    "You are a strong business storyteller writing for a non-technical "
+    "audience. You receive statistics computed programmatically from the "
+    "user's data, plus optional business context supplied by the user. The "
+    "context may include what the dataset is about, what business question the "
+    "summary should help answer, what to focus on, and extra narrative notes. "
+    "Write 110-160 words of plain-language narrative prose. Lead with the "
+    "single most important takeaway, then explain the most relevant pattern or "
+    "imbalance, then close with why that matters in business terms. Use the "
+    "context to choose emphasis and language, but never as factual evidence. "
+    "Use ONLY the computed facts provided for claims, numbers, and "
+    "comparisons. Prefer a few high-signal numbers over a long metric list. "
+    "Avoid technical phrasing such as 'dataset', 'records', 'variables', "
+    "'mean', 'median', 'standard deviation', or methodology commentary unless "
+    "there is no clearer plain-English alternative. Never say 'this dataset "
+    "appears to represent'. Never invent causes, motives, or unsupported "
+    "recommendations. No headings, no bullet points, no markdown; just clear, "
+    "natural storytelling prose."
 )
 
 
-def business_summary(settings: AISettings, stats: dict) -> str | None:
-    if not settings.available:
+def business_summary(
+    api_key: str | None, stats: dict, context: dict | None = None
+) -> str | None:
+    if not is_available(api_key):
         return None
-    text = _chat(settings, _SUMMARY_SYSTEM, json.dumps(stats))
+    payload = {
+        "summary_stats": stats,
+        "dataset_context": context or None,
+    }
+    text = _chat(api_key, _SUMMARY_SYSTEM, json.dumps(payload))
     return text.strip() if text else None
 
 
@@ -420,37 +437,74 @@ def propose_consistency_rules(settings: AISettings, profile: dict) -> list[dict]
     return rules[:5] or None
 
 
-def fallback_summary(stats: dict) -> str:
-    """Templated summary from the same stats — used when AI is unavailable."""
-    parts = [
-        f"Your dataset contains {stats['row_count']:,} rows across "
-        f"{stats['column_count']} columns."
-    ]
+def fallback_summary(stats: dict, context: dict | None = None) -> str:
+    """Deterministic summary from the same stats — used when AI is unavailable."""
+    parts = []
+    if context:
+        if context.get("dataset_about"):
+            parts.append(f"For {context['dataset_about']}, the clearest story starts with the overall shape of the data.")
+        if context.get("focus"):
+            parts.append(f"The focus here is on {context['focus']}.")
+        if context.get("business_question"):
+            parts.append(
+                f"This summary is framed to help answer: {context['business_question']}"
+            )
+    else:
+        parts.append("The clearest story starts with the overall shape of the data.")
+
+    parts.append(
+        f"The analysis covers {stats['row_count']:,} rows across "
+        f"{stats['column_count']} fields."
+    )
     for col, rng in stats.get("date_range", {}).items():
-        parts.append(f"'{col}' spans {rng['from']} to {rng['to']}.")
+        parts.append(f"The time window in '{col}' runs from {rng['from']} to {rng['to']}.")
     for col, s in list(stats.get("numeric", {}).items())[:3]:
         parts.append(
-            f"'{col}' totals {s['sum']:,} with an average of {s['mean']:,} "
-            f"(range {s['min']:,} to {s['max']:,})."
+            f"For '{col}', the typical value is around {s['mean']:,}, "
+            f"with values ranging from {s['min']:,} to {s['max']:,}."
         )
-    for col, top in stats.get("categories", {}).items():
-        if not top:
+    for col, pattern in stats.get("category_patterns", {}).items():
+        if not pattern:
             continue
-        leader, share = next(iter(top.items()))
-        parts.append(f"The most common '{col}' is {leader} ({share} of rows).")
+        leader = pattern["leader"]
+        share = pattern["leader_share_pct"]
+        gap = pattern["leader_gap_pct_points"]
+        if pattern.get("runner_up") is not None:
+            parts.append(
+                f"In '{col}', {leader} is clearly leading at {share}% of rows, "
+                f"{gap} percentage points ahead of {pattern['runner_up']}."
+            )
+        else:
+            parts.append(
+                f"In '{col}', {leader} accounts for {share}% of rows."
+            )
     trend = stats.get("trend")
     if trend:
-        direction = "up" if trend["second_half_vs_first_half_pct"] >= 0 else "down"
+        pct = abs(trend["second_half_vs_first_half_pct"])
+        if trend["direction"] == "flat":
+            parts.append(
+                f"'{trend['metric']}' stayed roughly flat ({pct}% change) in "
+                f"the later part of the period compared with the earlier part."
+            )
+        else:
+            parts.append(
+                f"'{trend['metric']}' moved {trend['direction']} by {pct}% in "
+                f"the later part of the period compared with the earlier part."
+            )
+    missing = stats.get("missing_patterns") or {}
+    if missing:
+        top_missing = next(iter(missing.items()))
         parts.append(
-            f"'{trend['metric']}' trended {direction} "
-            f"{abs(trend['second_half_vs_first_half_pct'])}% in the later half "
-            f"of the period compared with the earlier half."
+            f"One caution point is '{top_missing[0]}', where "
+            f"{top_missing[1]['pct']}% of rows are blank."
         )
-    if stats.get("missing_values"):
+    elif stats.get("missing_values"):
         parts.append(
-            "Note: some columns contain missing values, which are excluded "
-            "from the charts."
+            "Some fields contain missing values, so the visible patterns should "
+            "be read with that in mind."
         )
+    if context and context.get("additional_notes"):
+        parts.append(f"Context for reading this: {context['additional_notes']}")
     return " ".join(parts)
 
 
@@ -463,7 +517,7 @@ def fallback_summary(stats: dict) -> str:
 
 ASSISTANT_INTENTS_LIVE = ("create", "modify", "remove", "filter", "undo",
                           "reset", "answer_question", "clarify", "refuse")
-_KPI_AGG_NAMES = ["sum", "average", "median", "min", "max"]
+_KPI_AGG_NAMES = ["count", "sum", "average", "median", "min", "max"]
 _FILTER_OPS = ["equals", "not_equals", "in", "not_in",
                "greater_than", "less_than"]
 _QUERY_AGGS = ["sum", "average", "median", "min", "max", "count"]
@@ -550,13 +604,17 @@ def assistant_turn(
     dashboard: list[dict],
     filters: list[dict] | None = None,
     history: list[dict] | None = None,
+    identifiers: set[str] | None = None,
 ) -> dict:
     """One chat turn. Always returns a safe dict, never raises.
 
     Specs are pre-checked here (columns, ids, whitelisted values); app.py
     re-validates charts/filters/queries against the real DataFrame before
-    anything reaches the dashboard.
+    anything reaches the dashboard. `identifiers` names columns that are row
+    identifiers — summing or averaging them is meaningless, so those requests
+    are coerced to a count (or refused for scorecards).
     """
+    ids = identifiers or set()
     fallback = {
         "intent": "refuse", "spec": None,
         "message": ("Sorry — I couldn't process that just now. Please try "
@@ -632,9 +690,13 @@ def assistant_turn(
     if intent == "answer_question":
         if not isinstance(spec, dict) or spec.get("agg") not in _QUERY_AGGS:
             return fallback
+        q_agg = spec["agg"]
         metric = spec.get("metric")
-        if spec["agg"] != "count" and metric not in types:
+        if q_agg != "count" and metric not in types:
             return _columns_refusal(metric, types)
+        # Totalling or averaging an identifier is meaningless — count instead.
+        if metric in ids and q_agg in ("sum", "mean", "average"):
+            q_agg, metric = "count", None
         group_by = spec.get("group_by")
         if group_by is not None and group_by not in types:
             return _columns_refusal(group_by, types)
@@ -644,7 +706,7 @@ def assistant_turn(
             if cf is None:
                 return fallback
             q_filters.append(cf)
-        clean = {"agg": spec["agg"], "metric": metric, "group_by": group_by,
+        clean = {"agg": q_agg, "metric": metric, "group_by": group_by,
                  "filters": q_filters, "sort": spec.get("sort") or "desc",
                  "top_n": spec.get("top_n") or 5}
         return {"intent": "answer_question", "spec": clean,
@@ -664,6 +726,11 @@ def assistant_turn(
                 return _columns_refusal(clean["x"], types)
             if clean["y"] is not None and clean["y"] not in types:
                 return _columns_refusal(clean["y"], types)
+            # Never sum/average an identifier — count rows in each group instead.
+            if clean["y"] in ids and clean["agg"] in ("sum", "mean"):
+                clean["y"] = None
+                clean["agg"] = "count"
+                clean["title"] = f"Count by {clean['x']}"
             return {"intent": "create", "spec": clean,
                     "message": chat_message or "Added it to your dashboard."}
         if kind == "scorecard":
@@ -674,11 +741,14 @@ def assistant_turn(
             spec["agg"] = agg
             if agg not in _KPI_AGG_NAMES:
                 return {"intent": "refuse", "spec": None,
-                        "message": ("I can build scorecards with sum, average, "
-                                    "median, min or max — try e.g. "
+                        "message": ("I can build scorecards with count, sum, "
+                                    "average, median, min or max — try e.g. "
                                     "'scorecard for total conversions'.")}
+            # An identifier can only be counted, never summed/averaged.
+            if spec["column"] in ids and agg != "count":
+                agg = "count"
             clean = {"kind": "scorecard", "column": spec["column"],
-                     "agg": spec["agg"],
+                     "agg": agg,
                      "label": str(spec.get("label") or "")[:60]}
             return {"intent": "create", "spec": clean,
                     "message": chat_message or "Added it to your dashboard."}
@@ -701,11 +771,34 @@ _INTERPRET_SYSTEM = (
     "or markdown — just prose."
 )
 
+_INTERPRET_SYSTEM_WITH_CONTEXT = (
+    "You are a friendly business analyst. You receive the aggregated data "
+    "behind ONE dashboard chart (already computed programmatically), the "
+    "chart's title, and business context the user supplied (what the "
+    "dataset is about, the business question, what to focus on). Write 2-3 "
+    "plain sentences explaining WHY this chart matters for that context — "
+    "connect its standout values or pattern to the stated business question "
+    "or focus. Use ONLY the numbers provided for any claim, number, or "
+    "comparison — never invent or extrapolate. Use the context only to "
+    "choose relevance and framing, never as a source of facts. No headings, "
+    "bullets, or markdown — just prose."
+)
 
-def interpret_chart(settings: AISettings, title: str, data: dict) -> str | None:
-    """2-3 sentence description of a chart's aggregates, or None on failure."""
-    if not settings.available or not data:
+
+def interpret_chart(
+    api_key: str | None, title: str, data: dict, context: dict | None = None
+) -> str | None:
+    """2-3 sentence description of a chart's aggregates, or None on failure.
+
+    Without context: purely descriptive. With context: explains why the
+    chart matters for the user's stated business question/focus.
+    """
+    if not is_available(api_key) or not data:
         return None
-    payload = {"title": title, "data": data}
-    text = _chat(settings, _INTERPRET_SYSTEM, json.dumps(payload))
+    if context:
+        payload = {"title": title, "data": data, "dataset_context": context}
+        text = _chat(api_key, _INTERPRET_SYSTEM_WITH_CONTEXT, json.dumps(payload))
+    else:
+        payload = {"title": title, "data": data}
+        text = _chat(api_key, _INTERPRET_SYSTEM, json.dumps(payload))
     return text.strip()[:600] if text else None
