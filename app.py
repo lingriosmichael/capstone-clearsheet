@@ -1182,12 +1182,13 @@ def apply_chat_turn(df_full: pd.DataFrame, df_view: pd.DataFrame,
 
 def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
     """On-demand AI description under a chart. Cached per chart + filter
-    state so re-clicks are free and the text can't outlive the view it
-    describes. Closable; reopening a closed one comes from the cache.
-    Hidden entirely without an API key."""
+    state + dataset context so re-clicks are free and the text can't
+    outlive the view or context it describes. Closable; reopening a closed
+    one comes from the cache. Hidden entirely without an API key."""
     if not AI_ON:
         return
-    cache_key = json.dumps([spec, st.session_state.filters],
+    context = current_summary_context()
+    cache_key = json.dumps([spec, st.session_state.filters, context],
                            sort_keys=True, default=str)
     cached = st.session_state.interpretations.get(cache_key)
     hidden = cache_key in st.session_state.interp_hidden
@@ -1213,7 +1214,8 @@ def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
             st.rerun()
         with st.spinner("Reading the chart…"):
             data = charts.chart_data_summary(df, spec)
-            text = ai.interpret_chart(API_KEY, spec["title"], data)
+            text = ai.interpret_chart(API_KEY, spec["title"], data,
+                                      context=context)
         if text:
             st.session_state.interpretations[cache_key] = text
             st.rerun()
@@ -1500,7 +1502,8 @@ def step_dashboard() -> None:
         )
         render_context_editor()
         if (
-            summary_context_signature(current_summary_context())
+            not active
+            and summary_context_signature(current_summary_context())
             != (st.session_state.summary_context_applied or "")
         ):
             st.warning(

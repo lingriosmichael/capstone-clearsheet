@@ -425,14 +425,17 @@ def fallback_summary(stats: dict, context: dict | None = None) -> str:
             )
     trend = stats.get("trend")
     if trend:
-        direction = (
-            "up" if trend["second_half_vs_first_half_pct"] >= 0 else "down"
-        )
-        parts.append(
-            f"'{trend['metric']}' moved {direction} by "
-            f"{abs(trend['second_half_vs_first_half_pct'])}% in the later part "
-            f"of the period compared with the earlier part."
-        )
+        pct = abs(trend["second_half_vs_first_half_pct"])
+        if trend["direction"] == "flat":
+            parts.append(
+                f"'{trend['metric']}' stayed roughly flat ({pct}% change) in "
+                f"the later part of the period compared with the earlier part."
+            )
+        else:
+            parts.append(
+                f"'{trend['metric']}' moved {trend['direction']} by {pct}% in "
+                f"the later part of the period compared with the earlier part."
+            )
     missing = stats.get("missing_patterns") or {}
     if missing:
         top_missing = next(iter(missing.items()))
@@ -713,11 +716,34 @@ _INTERPRET_SYSTEM = (
     "or markdown — just prose."
 )
 
+_INTERPRET_SYSTEM_WITH_CONTEXT = (
+    "You are a friendly business analyst. You receive the aggregated data "
+    "behind ONE dashboard chart (already computed programmatically), the "
+    "chart's title, and business context the user supplied (what the "
+    "dataset is about, the business question, what to focus on). Write 2-3 "
+    "plain sentences explaining WHY this chart matters for that context — "
+    "connect its standout values or pattern to the stated business question "
+    "or focus. Use ONLY the numbers provided for any claim, number, or "
+    "comparison — never invent or extrapolate. Use the context only to "
+    "choose relevance and framing, never as a source of facts. No headings, "
+    "bullets, or markdown — just prose."
+)
 
-def interpret_chart(api_key: str | None, title: str, data: dict) -> str | None:
-    """2-3 sentence description of a chart's aggregates, or None on failure."""
+
+def interpret_chart(
+    api_key: str | None, title: str, data: dict, context: dict | None = None
+) -> str | None:
+    """2-3 sentence description of a chart's aggregates, or None on failure.
+
+    Without context: purely descriptive. With context: explains why the
+    chart matters for the user's stated business question/focus.
+    """
     if not is_available(api_key) or not data:
         return None
-    payload = {"title": title, "data": data}
-    text = _chat(api_key, _INTERPRET_SYSTEM, json.dumps(payload))
+    if context:
+        payload = {"title": title, "data": data, "dataset_context": context}
+        text = _chat(api_key, _INTERPRET_SYSTEM_WITH_CONTEXT, json.dumps(payload))
+    else:
+        payload = {"title": title, "data": data}
+        text = _chat(api_key, _INTERPRET_SYSTEM, json.dumps(payload))
     return text.strip()[:600] if text else None
