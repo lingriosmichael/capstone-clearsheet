@@ -233,7 +233,14 @@ if st.session_state.view == "app":
             format_func=lambda p: config.AI_PROVIDER_LABELS.get(p, p),
             key="ai_provider",
         )
-        st.markdown(theme.ai_status(AI_ON), unsafe_allow_html=True)
+        st.markdown(
+            theme.ai_status(
+                AI_ON,
+                provider_label=config.AI_PROVIDER_LABELS.get(
+                    AI_PROVIDER, AI_PROVIDER),
+            ),
+            unsafe_allow_html=True,
+        )
         if AI_ON:
             # Fold in tokens billed since the last rerun, then render the bar
             # from the latest header snapshot. Both reflect the previous

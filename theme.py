@@ -614,11 +614,11 @@ def sidebar_brand() -> str:
             '<div class="side-name">ClearSheet</div></div>')
 
 
-def ai_status(enabled: bool) -> str:
+def ai_status(enabled: bool, provider_label: str = "Groq") -> str:
     if enabled:
         dot, text = "on", "AI enhancement is on."
     else:
-        dot, text = "off", ("AI is off (no Groq key) — running in "
+        dot, text = "off", (f"AI is off (no {provider_label} key) — running in "
                             "rules-based mode. Everything still works.")
     return (f'<div class="side-status"><span class="dot {dot}"></span>'
             f'<span>{text}</span></div>')
