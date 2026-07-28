@@ -1,7 +1,8 @@
 # 📊 ClearSheet
 
-Upload a spreadsheet → review an automated quality check → get an instant
-interactive dashboard with a plain-language business summary.
+Upload a spreadsheet → review an automated quality check and cleaning
+suggestions → get an instant interactive dashboard with a plain-language
+business summary and a built-in assistant you can ask questions.
 
 Built for non-technical business users: no formulas, no pivot tables, no code.
 
@@ -10,32 +11,39 @@ Built for non-technical business users: no formulas, no pivot tables, no code.
 A three-step wizard on a single page:
 
 1. **Upload** — drop in a `.csv` or `.xlsx` file (multi-sheet workbooks get a
-   sheet selector).
+   sheet selector). Optionally **add a second table** and ClearSheet suggests
+   join keys and merges them for you (see "Joining a second table" below).
 2. **Review** — the app profiles your data with pandas (column types, missing
-   values, duplicates, outliers). If a Groq API key is configured, AI explains
+   values, duplicates, outliers) and proposes concrete **cleaning fixes** you
+   can apply or reject one by one. If a Groq API key is configured, AI explains
    the findings in plain language and suggests friendly labels and types. You
    accept or override everything before continuing.
-3. **Dashboard** — interactive Plotly charts chosen for your data, a
-   business-friendly summary banner, and sidebar controls to show/hide charts
-   or add your own.
+3. **Dashboard** — interactive Plotly charts chosen for your data, scorecard
+   KPIs, a business-friendly summary banner, and an assistant you can chat with
+   to ask questions, filter, and reshape the dashboard. Sidebar controls let
+   you show/hide anything or add your own charts, scorecards, and filters.
 
 ## Architecture principle
 
 **Pandas computes, the LLM communicates.** All statistics, type inference,
-and quality checks are deterministic pandas code. The LLM (Groq,
-`llama-3.3-70b-versatile`) only interprets, ranks, and labels — it never
-generates a number, so it can never hallucinate one. Every structured AI
-response is strict JSON, validated against the real DataFrame; anything
-referencing a non-existent column is silently discarded.
+quality checks, cleaning, filtering, and query answers are deterministic
+pandas code. The LLM (Groq, `llama-3.3-70b-versatile`) only interprets,
+ranks, labels, and turns your questions into *specs* — it never generates a
+number, so it can never hallucinate one. Every structured AI response is
+strict JSON, validated against the real DataFrame before anything is
+rendered or computed; anything referencing a non-existent column is silently
+discarded.
 
 ```
-app.py                Wizard UI — the only file that imports Streamlit
-profiling.py          Type inference, quality checks, summary stats (pure pandas)
-charts.py             Heuristic chart candidates, spec validation, themed Plotly figures
-ai.py                 Groq calls, strict-JSON parsing, fallbacks
-theme.py              Design system: OKLCH-derived palette, CSS, KPI/summary/stepper components
-config.py             Model name, limits, constants
-samples/              Demo Excel files (see "Demo sample files" below)
+app.py         Wizard UI — the only file that imports Streamlit
+profiling.py   Type inference, quality checks, cleaning candidates, summary stats (pure pandas)
+charts.py      Heuristic chart candidates, spec validation, themed Plotly figures
+views.py       Filters and whitelisted queries — the engine behind the assistant (pure pandas)
+merge.py       Join-key suggestion and deterministic two-table merge (pure pandas)
+ai.py          Groq calls, strict-JSON parsing, fallbacks
+theme.py       Design system: OKLCH-derived palette, CSS, KPI/summary/stepper components
+config.py      Model name, limits, constants
+samples/       Demo Excel files (see "Demo sample files" below)
 .streamlit/
   config.toml         Streamlit theme (token-derived colors) + 50 MB upload cap
   secrets.toml.example  Template — copy to secrets.toml and add your Groq key
@@ -46,21 +54,71 @@ primary, warm cream background, amber accent; Fraunces display / Inter
 body). All tokens live in `theme.py` as hex with their OKLCH source
 annotated; `charts.py` registers a matching Plotly template.
 
-### Fallback mode
+## The cleaning step
 
-If `GROQ_API_KEY` is missing (or a call fails), the app keeps working:
-pandas profiling still runs, heuristic rules still pick sensible charts
-(date + number → line, category + number → bar, …), and a templated
-statistical summary replaces the AI-written one. The AI layer is an
-enhancement, never a single point of failure.
+In the Review step, ClearSheet scans your data and proposes fixes. Nothing
+changes until you decide — each suggestion has an explicit Apply / Reject
+choice, and untouched suggestions keep their sensible default. Detections
+include:
+
+- **Quick fixes** — missing-value sentinels (`N/A`, `-`, `999`, …), likely
+  typos in category values, inconsistent formatting variants, and exact
+  duplicate rows.
+- **Reviewed suggestions** — semantic category merges (values that mean the
+  same thing), mixed data types in one column, missing numeric values,
+  statistical outliers, ambiguous date formats, implausible values, and
+  cross-column consistency rules (e.g. a total that should equal the sum of
+  its parts).
+
+With a Groq key, the AI adds a plain-language reason to each suggestion; the
+detections themselves are always deterministic pandas.
+
+## The dashboard assistant
+
+Below the charts, a chat assistant lets you steer the dashboard in plain
+language. The LLM only emits a validated spec — pandas does the work — so
+answers can never contradict the numbers. You can:
+
+- **Ask questions** ("what's the average order value in the North region?") and
+  get a computed answer.
+- **Add, remove, or retitle** charts and scorecards.
+- **Filter** the whole dashboard to a subset of rows (the summary and every
+  chart update together).
+- **Undo** the last change or **reset** the dashboard.
+
+Every chart also has an **Interpret** button that turns that chart's
+aggregates into a short plain-language reading.
+
+## Joining a second table
+
+In the Upload step, "🔗 Add another table (optional)" lets you bring in a
+lookup or companion file. ClearSheet ranks candidate join keys (exact
+column-name matches first, then value overlap), aligns mismatched dtypes so
+matches aren't silently dropped, and reports how many rows matched before you
+commit. Inner and left joins are supported. The combined upload must stay
+under the size cap in `config.py`.
+
+## Fallback mode
+
+If `GROQ_API_KEY` is missing (or any call fails), the app keeps working —
+the AI layer is an enhancement, never a single point of failure:
+
+- Profiling and cleaning detection still run (pandas), just without AI
+  explanations.
+- Heuristic rules still pick sensible charts (date + number → line,
+  category + number → bar, …).
+- A templated statistical summary replaces the AI-written one.
+- The assistant's manual counterparts still work: add-chart, add-scorecard,
+  and add-filter forms in the sidebar don't need AI at all.
 
 ### Architecture chart
 
 ```mermaid
 flowchart LR
-    A["1 · Upload<br/><small>app.py</small>"] --> B["2 · Review<br/><small>profiling.py · ai.py</small>"]
-    B --> C["3 · Dashboard<br/><small>charts.py · ai.py</small>"]
+    A["1 · Upload<br/><small>app.py · merge.py</small>"] --> B["2 · Review<br/><small>profiling.py · ai.py</small>"]
+    B --> C["3 · Dashboard<br/><small>charts.py · views.py · ai.py</small>"]
     B -. "no API key → built-in rules" .-> C
+    S["config.py · theme.py"] -.-> A & B & C
 ```
 
 ## Installation
@@ -108,14 +166,17 @@ The app opens at `http://localhost:8501`.
 
 ## Demo sample files
 
-The `samples/` folder contains three ready-made Excel files, each designed
-to showcase a specific part of the app. All contain synthetic data.
+The `samples/` folder contains ready-made Excel files, each designed to
+showcase a specific part of the app. All contain synthetic data.
 
 `samples/website_traffic.xlsx` — showcase the **Dashboard**
 
 `samples/sales_orders.xlsx` — showcase the **Review step**
 
 `samples/marketing_campaigns.xlsx` — showcase the **multi-sheet selector**
+
+`samples/order_accounts.csv` — the join-key companion for `sales_orders`,
+used to demo **"Add another table"** (not offered as a standalone sample).
 
 ## Troubleshooting
 
@@ -149,8 +210,11 @@ If that prints the ok line, the app will run.
 - Your data lives only in server memory for the duration of the session —
   nothing is written to disk or a database. "Start over" (or closing the
   tab) discards it.
-- Only the **schema** is sent to Groq: column names, inferred types,
-  profiling statistics, and a 5-row sample — never the full dataset.
+- Only the **schema and computed aggregates** are sent to Groq: column names,
+  inferred types, profiling statistics, and a 5-row sample; for chart
+  interpretation, the already-aggregated values behind that one chart; for
+  the assistant, your question plus the schema and current dashboard state —
+  never the full dataset.
 - Per Groq's API terms, inline API data is not retained or used for
   training. If your data is highly sensitive, review Groq's current data
   policy and your hosting choice as part of your own assessment.
@@ -158,14 +222,17 @@ If that prints the ok line, the app will run.
 ## Verifying it works
 
 1. **With a key:** upload `samples/website_traffic.xlsx` → read the AI
-   overview and per-column suggestions → approve → see AI-curated charts
-   and a written summary.
+   overview and per-column suggestions → apply or reject the cleaning
+   suggestions → approve → see AI-curated charts, KPI scorecards, and a
+   written summary. Ask the assistant a question and add a filter.
 2. **Without a key:** the identical flow completes with heuristic
    profiling, default charts, and a templated summary — no crashes.
 3. Upload `samples/marketing_campaigns.xlsx` → a sheet selector appears.
-   Upload a malformed file → a friendly error, not a traceback.
+4. From `samples/sales_orders.xlsx`, open "Add another table" and merge in
+   `samples/order_accounts.csv` → a suggested join key and match stats appear.
+5. Upload a malformed file → a friendly error, not a traceback.
 
 ## Out of scope (v1)
 
-Drag-and-drop grid editing, saved dashboards, user accounts, data
-transformations beyond type coercion, and export — all candidates for v2.
+Drag-and-drop grid editing, saved dashboards, user accounts, data export,
+geographic/map charts, and multi-series charts — all candidates for v2.
