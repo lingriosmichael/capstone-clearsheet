@@ -9,7 +9,7 @@ DEFAULT_AI_PROVIDER = "groq"  # used if secrets.toml doesn't set AI_PROVIDER
 
 AI_MODELS = {  # change here when a vendor rotates models
     "groq": "llama-3.3-70b-versatile",
-    "openai": "gpt-4o-mini",
+    "openai": "gpt-5-mini",
 }
 AI_API_KEY_SECRETS = {  # provider -> the st.secrets key holding its API key
     "groq": "GROQ_API_KEY",
