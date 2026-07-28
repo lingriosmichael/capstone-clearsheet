@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
 
 from config import (
     DEFAULT_CHART_COUNT,
@@ -47,9 +48,16 @@ def _client(api_key: str):
 # renders the sidebar capacity bar. This module never imports Streamlit, so the
 # data crosses the boundary as a plain dict + a drainable token counter rather
 # than by writing session state directly.
+#
+# Streamlit runs each session's script in its own thread, so these globals are
+# shared across concurrent users of one process. _LAST_QUOTA is org-scoped by
+# design (Groq's limit is per-org, not per-session) so cross-session visibility
+# is expected. _PENDING_TOKENS is protected by a lock purely to avoid a lost
+# update if two sessions call _capture_quota at the same instant.
 # --------------------------------------------------------------------------- #
 _LAST_QUOTA: dict | None = None   # snapshot from the most recent Groq response
 _PENDING_TOKENS = 0               # tokens billed since the last drain (see app.py)
+_TOKENS_LOCK = threading.Lock()
 
 
 def last_quota() -> dict | None:
@@ -62,7 +70,8 @@ def drain_pending_tokens() -> int:
     """Tokens billed since the last drain; resets to 0. app.py calls this once
     per rerun to accumulate a session estimate, so each call is counted once."""
     global _PENDING_TOKENS
-    n, _PENDING_TOKENS = _PENDING_TOKENS, 0
+    with _TOKENS_LOCK:
+        n, _PENDING_TOKENS = _PENDING_TOKENS, 0
     return n
 
 
@@ -98,7 +107,8 @@ def _capture_quota(headers, completion) -> None:
     try:
         used = getattr(getattr(completion, "usage", None), "total_tokens", None)
         if used:
-            _PENDING_TOKENS += used
+            with _TOKENS_LOCK:
+                _PENDING_TOKENS += used
         _LAST_QUOTA = {
             "req_limit":     _to_int(headers.get("x-ratelimit-limit-requests")),
             "req_remaining": _to_int(headers.get("x-ratelimit-remaining-requests")),

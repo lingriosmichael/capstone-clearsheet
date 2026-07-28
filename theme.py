@@ -7,6 +7,8 @@ white cards, serif display type (Fraunces), Inter body.
 
 from __future__ import annotations
 
+import math
+
 PALETTE = {
     # User's design tokens (converted from OKLCH to sRGB hex)
     "green_deep": "#1C5757",   # primary — oklch(0.42 0.06 195), deep teal
@@ -398,6 +400,10 @@ h2.sample-headline-title {{
     font-family: 'Fraunces', Georgia, serif; font-size: 17px; font-weight: 600;
     color: {PALETTE["ink"]};
 }}
+.cap-pct-suffix {{
+    font-family: 'Inter', sans-serif; font-size: 10.5px; font-weight: 600;
+    color: {PALETTE["muted"]}; margin-left: 3px;
+}}
 .cap-track {{
     height: 8px; border-radius: 999px; background: {PALETTE["border"]};
     overflow: hidden;
@@ -412,7 +418,10 @@ h2.sample-headline-title {{
 .cap-sub strong {{ color: {PALETTE["ink"]}; font-weight: 600; }}
 .cap-est {{
     font-size: 11px; color: {PALETTE["muted"]}; margin-top: 6px;
-    padding-top: 8px; border-top: 1px dashed {PALETTE["border"]};
+}}
+.cap-note {{
+    font-size: 10.5px; color: {PALETTE["muted"]}; line-height: 1.4;
+    margin-top: 8px; padding-top: 8px; border-top: 1px dashed {PALETTE["border"]};
 }}
 </style>
 """
@@ -630,6 +639,10 @@ def _fmt_duration(seconds: float | None) -> str | None:
     return "under 1m"
 
 
+_CAP_NOTE = ("Tracks ClearSheet's daily Groq request allowance — not how much "
+             "of your spreadsheet data is sent per request.")
+
+
 def ai_capacity(quota: dict | None, session_tokens: int = 0,
                 low_pct: float = 0.20) -> str:
     """Sidebar AI-capacity panel driven by ai.last_quota().
@@ -638,6 +651,9 @@ def ai_capacity(quota: dict | None, session_tokens: int = 0,
     countdown, and an optional per-session token estimate. Before the first
     AI call of the process there is no header data, so it shows a neutral
     'available after your first request' state rather than a fake 0/100%.
+
+    The headline number always says "remaining" explicitly (never a bare
+    percentage) so it can't be misread as usage/exposure at a glance.
     """
     limit = (quota or {}).get("req_limit")
     remaining = (quota or {}).get("req_remaining")
@@ -649,6 +665,7 @@ def ai_capacity(quota: dict | None, session_tokens: int = 0,
             f'<span class="cap-pct" style="color:{PALETTE["muted"]}">—</span></div>'
             '<div class="cap-track"><div class="cap-fill" style="width:0"></div></div>'
             '<div class="cap-sub">Available after your first AI request.</div>'
+            f'<div class="cap-note">{_CAP_NOTE}</div>'
             '</div>'
         )
 
@@ -671,12 +688,18 @@ def ai_capacity(quota: dict | None, session_tokens: int = 0,
         est = (f'<div class="cap-est">≈ {compact(session_tokens)} tokens used '
                f'this session (estimate)</div>')
 
+    # Floor, don't round: rounding 999/1000 up to "100% remaining" would
+    # overstate capacity on a number clients treat as literal.
+    pct_int = math.floor(pct * 100)
+
     return (
         '<div class="cap-wrap">'
         '<div class="cap-row"><span class="cap-label">AI capacity today</span>'
-        f'<span class="cap-pct">{round(pct * 100)}%</span></div>'
+        f'<span class="cap-pct">{pct_int}%'
+        f'<span class="cap-pct-suffix">remaining</span></span></div>'
         f'<div class="cap-track"><div class="cap-fill {state}" '
-        f'style="width:{pct * 100:.0f}%"></div></div>'
+        f'style="width:{pct_int}%"></div></div>'
         f'<div class="cap-sub">{sub}</div>{est}'
+        f'<div class="cap-note">{_CAP_NOTE}</div>'
         '</div>'
     )
