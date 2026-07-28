@@ -1382,23 +1382,50 @@ def compute_summary_stats(df: pd.DataFrame, types: dict[str, str]) -> dict:
 
     stats["numeric"] = {}
     for col in numeric_cols[:5]:
-        s = df[col].dropna()
+        s = pd.to_numeric(df[col], errors="coerce").dropna()
         if s.empty:
             continue
+        mean = float(s.mean())
+        std = float(s.std()) if len(s) > 1 else 0.0
+        spread_pct = round(100 * std / abs(mean), 1) if mean else None
         stats["numeric"][col] = {
             "sum": round(float(s.sum()), 2),
-            "mean": round(float(s.mean()), 2),
+            "mean": round(mean, 2),
+            "median": round(float(s.median()), 2),
             "min": round(float(s.min()), 2),
             "max": round(float(s.max()), 2),
+            "std": round(std, 2),
+            "spread_pct_of_mean": spread_pct,
         }
 
     stats["categories"] = {}
+    stats["category_patterns"] = {}
     for col in cat_cols[:3]:
-        vc = df[col].value_counts(normalize=True).head(3)
+        vc_full = df[col].dropna().value_counts(normalize=True)
+        vc = vc_full.head(3)
         if vc.empty:
             continue
         stats["categories"][col] = {
             str(k): f"{round(100 * v, 1)}%" for k, v in vc.items()
+        }
+        leader = vc_full.index[0]
+        leader_share = round(100 * float(vc_full.iloc[0]), 1)
+        runner_up = (str(vc_full.index[1]) if len(vc_full) > 1 else None)
+        runner_up_share = (
+            round(100 * float(vc_full.iloc[1]), 1) if len(vc_full) > 1 else None
+        )
+        gap = (
+            round(leader_share - runner_up_share, 1)
+            if runner_up_share is not None
+            else leader_share
+        )
+        stats["category_patterns"][col] = {
+            "leader": str(leader),
+            "leader_share_pct": leader_share,
+            "runner_up": runner_up,
+            "runner_up_share_pct": runner_up_share,
+            "leader_gap_pct_points": gap,
+            "top_3_share_pct": round(100 * float(vc_full.head(3).sum()), 1),
         }
 
     stats["date_range"] = {}
@@ -1423,7 +1450,12 @@ def compute_summary_stats(df: pd.DataFrame, types: dict[str, str]) -> dict:
                 stats["trend"] = {
                     "metric": n,
                     "over": d,
+                    "first_half_total": round(float(first), 2),
+                    "second_half_total": round(float(second), 2),
                     "second_half_vs_first_half_pct": change,
+                    "direction": ("up" if change > 3
+                                   else "down" if change < -3
+                                   else "flat"),
                 }
 
     missing = {
@@ -1431,4 +1463,15 @@ def compute_summary_stats(df: pd.DataFrame, types: dict[str, str]) -> dict:
     }
     if missing:
         stats["missing_values"] = missing
+        total_rows = max(len(df), 1)
+        sorted_missing = sorted(
+            missing.items(), key=lambda item: item[1], reverse=True
+        )[:5]
+        stats["missing_patterns"] = {
+            col: {
+                "count": count,
+                "pct": round(100 * count / total_rows, 1),
+            }
+            for col, count in sorted_missing
+        }
     return stats
