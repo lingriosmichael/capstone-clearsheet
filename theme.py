@@ -7,6 +7,8 @@ white cards, serif display type (Fraunces), Inter body.
 
 from __future__ import annotations
 
+import math
+
 PALETTE = {
     # User's design tokens (converted from OKLCH to sRGB hex)
     "green_deep": "#1C5757",   # primary — oklch(0.42 0.06 195), deep teal
@@ -380,6 +382,47 @@ h2.sample-headline-title {{
     border-radius: 10px; padding: 9px 12px; margin: 2px 4px 10px 4px;
 }}
 .chart-interpret .summary-pill {{ margin-right: 6px; }}
+
+/* AI capacity bar (sidebar) ---------------------------------------------- */
+.cap-wrap {{
+    background: {PALETTE["cream"]}; border: 1px solid {PALETTE["border"]};
+    border-radius: 10px; padding: 11px 12px; margin: 0 0 14px 0;
+}}
+.cap-row {{
+    display: flex; align-items: baseline; justify-content: space-between;
+    margin-bottom: 7px;
+}}
+.cap-label {{
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.08em;
+    text-transform: uppercase; color: {PALETTE["muted"]};
+}}
+.cap-pct {{
+    font-family: 'Fraunces', Georgia, serif; font-size: 17px; font-weight: 600;
+    color: {PALETTE["ink"]};
+}}
+.cap-pct-suffix {{
+    font-family: 'Inter', sans-serif; font-size: 10.5px; font-weight: 600;
+    color: {PALETTE["muted"]}; margin-left: 3px;
+}}
+.cap-track {{
+    height: 8px; border-radius: 999px; background: {PALETTE["border"]};
+    overflow: hidden;
+}}
+.cap-fill {{ height: 100%; border-radius: 999px; transition: width .5s ease; }}
+.cap-fill.ok   {{ background: {PALETTE["green_text"]}; }}
+.cap-fill.low  {{ background: {PALETTE["amber"]}; }}
+.cap-fill.none {{ background: {PALETTE["rust"]}; }}
+.cap-sub {{
+    font-size: 11.5px; color: {PALETTE["muted"]}; line-height: 1.4; margin-top: 8px;
+}}
+.cap-sub strong {{ color: {PALETTE["ink"]}; font-weight: 600; }}
+.cap-est {{
+    font-size: 11px; color: {PALETTE["muted"]}; margin-top: 6px;
+}}
+.cap-note {{
+    font-size: 10.5px; color: {PALETTE["muted"]}; line-height: 1.4;
+    margin-top: 8px; padding-top: 8px; border-top: 1px dashed {PALETTE["border"]};
+}}
 </style>
 """
 
@@ -571,11 +614,92 @@ def sidebar_brand() -> str:
             '<div class="side-name">ClearSheet</div></div>')
 
 
-def ai_status(enabled: bool) -> str:
+def ai_status(enabled: bool, provider_label: str = "Groq") -> str:
     if enabled:
         dot, text = "on", "AI enhancement is on."
     else:
-        dot, text = "off", ("AI is off (no Groq key) — running in "
+        dot, text = "off", (f"AI is off (no {provider_label} key) — running in "
                             "rules-based mode. Everything still works.")
     return (f'<div class="side-status"><span class="dot {dot}"></span>'
             f'<span>{text}</span></div>')
+
+
+def _fmt_duration(seconds: float | None) -> str | None:
+    """Seconds -> '3h 42m' / '51m' / 'under 1m'. None if not a usable value."""
+    if not seconds or seconds < 0:
+        return None
+    h, rem = divmod(int(seconds), 3600)
+    m = rem // 60
+    if h and m:
+        return f"{h}h {m:02d}m"
+    if h:
+        return f"{h}h"
+    if m:
+        return f"{m}m"
+    return "under 1m"
+
+
+def ai_capacity(quota: dict | None, session_tokens: int = 0,
+                low_pct: float = 0.20, provider_label: str = "your AI provider") -> str:
+    """Sidebar AI-capacity panel driven by ai.last_quota().
+
+    Shows requests remaining today (real, header-backed) plus its reset
+    countdown, and an optional per-session token estimate. Before the first
+    AI call of the process there is no header data, so it shows a neutral
+    'available after your first request' state rather than a fake 0/100%.
+
+    The headline number always says "remaining" explicitly (never a bare
+    percentage) so it can't be misread as usage/exposure at a glance.
+    provider_label names the active backend (e.g. "Groq"/"OpenAI") so the
+    disclosure stays accurate no matter which one is configured.
+    """
+    note = (f"Tracks ClearSheet's daily {provider_label} request allowance — "
+            "not how much of your spreadsheet data is sent per request.")
+    limit = (quota or {}).get("req_limit")
+    remaining = (quota or {}).get("req_remaining")
+
+    if not limit or remaining is None:  # no call yet this process
+        return (
+            '<div class="cap-wrap">'
+            '<div class="cap-row"><span class="cap-label">AI capacity today</span>'
+            f'<span class="cap-pct" style="color:{PALETTE["muted"]}">—</span></div>'
+            '<div class="cap-track"><div class="cap-fill" style="width:0"></div></div>'
+            '<div class="cap-sub">Available after your first AI request.</div>'
+            f'<div class="cap-note">{note}</div>'
+            '</div>'
+        )
+
+    pct = max(0.0, min(1.0, remaining / limit))
+    state = "none" if remaining <= 0 else ("low" if pct < low_pct else "ok")
+    reset = _fmt_duration((quota or {}).get("req_reset_s"))
+
+    if state == "none":
+        sub = ('<strong>Daily limit reached.</strong> ClearSheet is using its '
+               'built-in analysis.')
+        if reset:
+            sub += f' Full AI capacity returns in {reset}.'
+    else:
+        sub = f'<strong>{remaining:,}</strong> of {limit:,} requests left'
+        if reset:
+            sub += f' · resets in {reset}'
+
+    est = ''
+    if session_tokens > 0:
+        est = (f'<div class="cap-est">≈ {compact(session_tokens)} tokens used '
+               f'this session (estimate)</div>')
+
+    # Floor, don't round: rounding 999/1000 up to "100% remaining" would
+    # overstate capacity on a number clients treat as literal.
+    pct_int = math.floor(pct * 100)
+
+    return (
+        '<div class="cap-wrap">'
+        '<div class="cap-row"><span class="cap-label">AI capacity today</span>'
+        f'<span class="cap-pct">{pct_int}%'
+        f'<span class="cap-pct-suffix">remaining</span></span></div>'
+        f'<div class="cap-track"><div class="cap-fill {state}" '
+        f'style="width:{pct_int}%"></div></div>'
+        f'<div class="cap-sub">{sub}</div>{est}'
+        f'<div class="cap-note">{note}</div>'
+        '</div>'
+    )

@@ -32,6 +32,7 @@ st.markdown(theme.GLOBAL_CSS, unsafe_allow_html=True)
 # --------------------------------------------------------------------------- #
 DEFAULTS = {
     "step": 1,            # 1=Upload, 2=Review, 3=Dashboard
+    "session_tokens": 0,  # running estimate of AI tokens used this session
     "df_raw": None,       # DataFrame as uploaded
     "df_cleaned": None,   # df_raw after approved cleaning fixes, before schema
     "df_final": None,     # DataFrame after approved schema
@@ -59,7 +60,7 @@ DEFAULTS = {
     "filters": [],           # active global filter specs
     "dash_undo": None,       # snapshot for one-level undo of chat actions
     "approved_state": None,  # dashboard state as of approval (for reset)
-    "interpretations": {},   # cache: (chart id + filters) -> AI description
+    "interpretations": {},   # cache: (chart id + filters) -> {"text", "is_ai"}
     "interp_hidden": [],     # cache keys the user closed (reopen is free)
     "hidden_kpis": [],       # scorecard ids hidden by toggle or chat (durable)
     "is_sample_demo": None,  # label of the sample file in use, or None for a real upload
@@ -101,9 +102,17 @@ def reset_app() -> None:
         del st.session_state[key]
 
 
-def get_api_key() -> str | None:
+def get_ai_provider() -> str:
     try:
-        return st.secrets.get("GROQ_API_KEY")
+        name = st.secrets.get("AI_PROVIDER", config.DEFAULT_AI_PROVIDER)
+    except Exception:
+        return config.DEFAULT_AI_PROVIDER
+    return name if name in config.AI_MODELS else config.DEFAULT_AI_PROVIDER
+
+
+def get_api_key(provider: str) -> str | None:
+    try:
+        return st.secrets.get(config.AI_API_KEY_SECRETS.get(provider))
     except Exception:
         return None
 
@@ -112,8 +121,27 @@ init_state()
 # Kept outside DEFAULTS/reset_app() on purpose: "Start over" mid-session should
 # land on a blank Upload step, not send a returning user back to the pitch.
 st.session_state.setdefault("view", "landing")  # "landing" | "app"
-API_KEY = get_api_key()
-AI_ON = ai.is_available(API_KEY)
+
+# Provider is a runtime choice (sidebar selectbox below), not just a deploy-time
+# default — kept outside DEFAULTS/reset_app() for the same reason as "view": a
+# "Start over" on the current dataset shouldn't also silently switch your AI
+# backend back to the secrets.toml default.
+AI_PROVIDERS = list(config.AI_MODELS)
+st.session_state.setdefault("ai_provider", get_ai_provider())
+if st.session_state.ai_provider not in AI_PROVIDERS:
+    st.session_state.ai_provider = get_ai_provider()
+AI_PROVIDER = st.session_state.ai_provider
+
+# Groq and OpenAI tokens aren't the same unit — mixing them into one running
+# "session estimate" would be meaningless, so switching providers starts a
+# fresh count. (Each provider's own request-quota snapshot is independent
+# already — see ai.last_quota — so nothing else needs resetting here.)
+if st.session_state.get("_ai_provider_seen") != AI_PROVIDER:
+    st.session_state.session_tokens = 0
+    st.session_state._ai_provider_seen = AI_PROVIDER
+
+AI_SETTINGS = ai.AISettings(api_key=get_api_key(AI_PROVIDER), provider=AI_PROVIDER)
+AI_ON = AI_SETTINGS.available
 
 
 def current_summary_context() -> dict | None:
@@ -171,7 +199,7 @@ def build_summary_text(
     stats: dict, context: dict | None = None
 ) -> tuple[str, bool]:
     """Generate one summary from deterministic stats plus optional context."""
-    summary = ai.business_summary(API_KEY, stats, context=context)
+    summary = ai.business_summary(AI_SETTINGS, stats, context=context)
     return (summary or ai.fallback_summary(stats, context=context), summary is not None)
 
 
@@ -199,7 +227,36 @@ def filtered_summary_key(filters: list[dict], context: dict | None) -> str:
 if st.session_state.view == "app":
     with st.sidebar:
         st.markdown(theme.sidebar_brand(), unsafe_allow_html=True)
-        st.markdown(theme.ai_status(AI_ON), unsafe_allow_html=True)
+        st.selectbox(
+            "AI provider",
+            AI_PROVIDERS,
+            format_func=lambda p: config.AI_PROVIDER_LABELS.get(p, p),
+            key="ai_provider",
+        )
+        st.markdown(
+            theme.ai_status(
+                AI_ON,
+                provider_label=config.AI_PROVIDER_LABELS.get(
+                    AI_PROVIDER, AI_PROVIDER),
+            ),
+            unsafe_allow_html=True,
+        )
+        if AI_ON:
+            # Fold in tokens billed since the last rerun, then render the bar
+            # from the latest header snapshot. Both reflect the previous
+            # interaction and catch up on the next rerun (a snapshot, not a
+            # live ticker).
+            st.session_state.session_tokens += ai.drain_pending_tokens()
+            st.markdown(
+                theme.ai_capacity(
+                    ai.last_quota(AI_PROVIDER),
+                    st.session_state.session_tokens,
+                    low_pct=config.CAPACITY_LOW_PCT,
+                    provider_label=config.AI_PROVIDER_LABELS.get(
+                        AI_PROVIDER, AI_PROVIDER),
+                ),
+                unsafe_allow_html=True,
+            )
         if st.button("↺ Start over", use_container_width=True):
             reset_app()
             st.rerun()
@@ -371,7 +428,7 @@ def prepare_cleaning_candidates(
     # never asserts a violation itself. Skipped entirely if AI is
     # unavailable, since there's no generic way to guess which
     # columns relate to each other without that semantic step.
-    rules = ai.propose_consistency_rules(API_KEY, profile)
+    rules = ai.propose_consistency_rules(AI_SETTINGS, profile)
     if rules:
         consistency_candidates = profiling.evaluate_consistency_rules(df, rules)
         if consistency_candidates:
@@ -384,7 +441,7 @@ def prepare_cleaning_candidates(
     # — a single-option (always-leave-as-is) candidate has
     # nothing to pick between.
     decidable = [c for c in candidates if len(c["allowed_actions"]) > 1]
-    ai_fixes = ai.review_cleaning_fixes(API_KEY, decidable)
+    ai_fixes = ai.review_cleaning_fixes(AI_SETTINGS, decidable)
     for c in candidates:
         override = (ai_fixes or {}).get(c["id"])
         if override:
@@ -675,7 +732,7 @@ def step_upload() -> None:
                 try:
                     with st.spinner("Analyzing your data…"):
                         profile = profiling.profile_dataframe(df)
-                        ai_review = ai.review_schema(API_KEY, profile)
+                        ai_review = ai.review_schema(AI_SETTINGS, profile)
                         schema_editor = build_schema_editor(profile, ai_review)
                         candidates = prepare_cleaning_candidates(df, profile)
                 except Exception:
@@ -966,7 +1023,7 @@ def step_review() -> None:
                 ]
 
                 # AI ranking layer (optional): re-order/re-title picks.
-                picks = ai.rank_charts(API_KEY, specs, types)
+                picks = ai.rank_charts(AI_SETTINGS, specs, types)
                 if picks:
                     by_id = {s["id"]: s for s in specs}
                     ordered, seen = [], set()
@@ -983,6 +1040,11 @@ def step_review() -> None:
                 # Summary: AI narration of pandas-computed stats, or template.
                 stats = profiling.compute_summary_stats(df_final, types)
                 st.session_state.stats = stats
+                summary = ai.business_summary(AI_SETTINGS, stats)
+                st.session_state.summary_is_ai = summary is not None
+                st.session_state.summary_text = summary or ai.fallback_summary(
+                    stats
+                )
                 st.session_state.summary_cache = {}
                 store_base_summary(stats)
 
@@ -1194,11 +1256,12 @@ def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
     hidden = cache_key in st.session_state.interp_hidden
 
     if cached and not hidden:
+        pill = "AI" if cached["is_ai"] else "Data"
         text_col, close_col = st.columns([11, 1])
         with text_col:
             st.markdown(
                 f'<div class="chart-interpret">'
-                f'<span class="summary-pill">AI</span> {cached}</div>',
+                f'<span class="summary-pill">{pill}</span> {cached["text"]}</div>',
                 unsafe_allow_html=True,
             )
         with close_col:
@@ -1214,10 +1277,15 @@ def render_interpretation(df: pd.DataFrame, spec: dict) -> None:
             st.rerun()
         with st.spinner("Reading the chart…"):
             data = charts.chart_data_summary(df, spec)
-            text = ai.interpret_chart(API_KEY, spec["title"], data,
+            text = ai.interpret_chart(AI_SETTINGS, spec["title"], data,
                                       context=context)
+            is_ai = text is not None
+            if not text and data:  # AI unavailable/failed — describe it anyway
+                text = ai.fallback_chart_interpretation(data)
         if text:
-            st.session_state.interpretations[cache_key] = text
+            st.session_state.interpretations[cache_key] = {
+                "text": text, "is_ai": is_ai,
+            }
             st.rerun()
         else:
             st.caption("Couldn't interpret this chart right now — try again "
@@ -1254,7 +1322,7 @@ def assistant_chat(df_full: pd.DataFrame, df_view: pd.DataFrame,
     history.append({"role": "user", "content": text.strip()})
     with st.spinner("Thinking…"):
         turn = ai.assistant_turn(
-            API_KEY, text, current_types(df_full),
+            AI_SETTINGS, text, current_types(df_full),
             dashboard_config(kpis, specs),
             st.session_state.filters, history[:-1],
             identifiers=profiling.identifier_columns(df_full),

@@ -14,32 +14,94 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
+from dataclasses import dataclass
+from datetime import date
 
 from config import (
+    AI_MAX_RETRIES,
+    AI_MODELS,
+    AI_TIMEOUT_SECONDS,
     DEFAULT_CHART_COUNT,
     FINAL_TYPES,
-    GROQ_MAX_RETRIES,
-    GROQ_MODEL,
-    GROQ_TIMEOUT_SECONDS,
 )
+from providers import ChatResult, build_provider
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?|```", re.IGNORECASE)
 
 
 # --------------------------------------------------------------------------- #
-# Client plumbing
+# Settings
 # --------------------------------------------------------------------------- #
-def is_available(api_key: str | None) -> bool:
-    return bool(api_key and api_key.strip())
+@dataclass(frozen=True)
+class AISettings:
+    """Everything ai.py needs to reach the configured LLM provider. Built once
+    in app.py (the only place allowed to read st.secrets) and threaded through
+    every public function here, the same way a bare api_key used to be."""
+    api_key: str | None
+    provider: str
+
+    @property
+    def available(self) -> bool:
+        return bool(self.api_key and self.api_key.strip())
 
 
-def _client(api_key: str):
-    from groq import Groq  # lazy import: app still runs if SDK is absent
+# --------------------------------------------------------------------------- #
+# Rate-limit telemetry
+#
+# Every provider returns its daily request budget and reset countdown in
+# response headers (providers.py normalizes this per-vendor). We snapshot the
+# most recent one per provider here and expose it to app.py, which renders the
+# sidebar capacity bar. This module never imports Streamlit, so the data
+# crosses the boundary as a plain dict + a drainable token counter rather than
+# by writing session state directly.
+#
+# Streamlit runs each session's script in its own thread, so these globals are
+# shared across concurrent users of one process. _LAST_QUOTA is keyed by
+# provider name and org-scoped by design (a provider's limit is per-org, not
+# per-session) so cross-session visibility within the same provider is
+# expected — but the provider itself is a per-session runtime choice (see
+# app.py's sidebar selector), so one vendor's snapshot must never bleed into
+# another's. _PENDING_TOKENS is protected by a lock purely to avoid a lost
+# update if two sessions call _capture_quota at the same instant.
+# --------------------------------------------------------------------------- #
+_LAST_QUOTA: dict[str, dict] = {}  # provider -> snapshot from its most recent response
+_PENDING_TOKENS = 0                # tokens billed since the last drain (see app.py)
+_TOKENS_LOCK = threading.Lock()
 
-    return Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS)
+
+def last_quota(provider: str) -> dict | None:
+    """Rate-limit snapshot from the most recent call to this provider, or
+    None if no call to it has happened yet this process. Org-scoped and
+    point-in-time."""
+    return _LAST_QUOTA.get(provider)
 
 
-def _chat(api_key: str, system: str, user: str,
+def drain_pending_tokens() -> int:
+    """Tokens billed since the last drain; resets to 0. app.py calls this once
+    per rerun to accumulate a session estimate, so each call is counted once."""
+    global _PENDING_TOKENS
+    with _TOKENS_LOCK:
+        n, _PENDING_TOKENS = _PENDING_TOKENS, 0
+    return n
+
+
+def _capture_quota(provider: str, result: ChatResult) -> None:
+    """Read token usage + rate-limit snapshot off a ChatResult. Never raises:
+    telemetry must not break an otherwise-working AI call."""
+    global _PENDING_TOKENS
+    try:
+        if result.used_tokens:
+            with _TOKENS_LOCK:
+                _PENDING_TOKENS += result.used_tokens
+        if result.quota:
+            _LAST_QUOTA[provider] = result.quota
+    except Exception as e:
+        print(f"[AI DEBUG] quota capture failed: {type(e).__name__}: {e}",
+              file=sys.stderr)
+
+
+def _chat(settings: AISettings, system: str, user: str,
           json_mode: bool = False) -> str | None:
     """One chat completion; returns raw text or None on any failure.
 
@@ -48,26 +110,24 @@ def _chat(api_key: str, system: str, user: str,
     silently fall back to a plain call so nothing new can break.
     """
     try:
-        client = _client(api_key)
-        kwargs = dict(
-            model=GROQ_MODEL,
-            max_tokens=2000,
-            temperature=0.3,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        )
+        provider = build_provider(settings.provider, settings.api_key,
+                                   AI_TIMEOUT_SECONDS)
+        model = AI_MODELS[settings.provider]
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
         if json_mode:
             try:
-                resp = client.chat.completions.create(
-                    response_format={"type": "json_object"}, **kwargs)
-                return resp.choices[0].message.content
+                result = provider.chat(model, messages, json_mode=True)
+                _capture_quota(settings.provider, result)
+                return result.text
             except Exception as e:
                 print(f"[AI DEBUG] json-mode call failed: "
                       f"{type(e).__name__}: {e}", file=sys.stderr)
-        resp = client.chat.completions.create(**kwargs)
-        return resp.choices[0].message.content
+        result = provider.chat(model, messages)
+        _capture_quota(settings.provider, result)
+        return result.text
     except Exception as e:
         print(f"[AI DEBUG] chat call failed: {type(e).__name__}: {e}",
               file=sys.stderr)
@@ -92,11 +152,11 @@ def _extract_json(raw: str) -> dict | list | None:
     return None
 
 
-def _chat_json(api_key: str, system: str, user: str) -> dict | list | None:
+def _chat_json(settings: AISettings, system: str, user: str) -> dict | list | None:
     """Chat expecting strict JSON. JSON mode + tolerant parsing, retries
     once, else None."""
-    for _ in range(1 + GROQ_MAX_RETRIES):
-        raw = _chat(api_key, system, user, json_mode=True)
+    for _ in range(1 + AI_MAX_RETRIES):
+        raw = _chat(settings, system, user, json_mode=True)
         if raw is None:
             continue
         result = _extract_json(raw)
@@ -123,9 +183,9 @@ _SCHEMA_SYSTEM = (
 )
 
 
-def review_schema(api_key: str | None, profile: dict) -> dict | None:
+def review_schema(settings: AISettings, profile: dict) -> dict | None:
     """LLM commentary on the pandas profile. Returns validated dict or None."""
-    if not is_available(api_key):
+    if not settings.available:
         return None
     payload = {
         "row_count": profile["row_count"],
@@ -137,7 +197,7 @@ def review_schema(api_key: str | None, profile: dict) -> dict | None:
         "issues": profile["issues"],
         "sample_rows": profile["sample_rows"],
     }
-    result = _chat_json(api_key, _SCHEMA_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _SCHEMA_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -176,13 +236,13 @@ _RANK_SYSTEM = (
 
 
 def rank_charts(
-    api_key: str | None, candidates: list[dict], types: dict[str, str]
+    settings: AISettings, candidates: list[dict], types: dict[str, str]
 ) -> list[dict] | None:
     """Return [{'id', 'title'}] for the AI's picks, or None for fallback."""
-    if not is_available(api_key) or not candidates:
+    if not settings.available or not candidates:
         return None
     payload = {"column_types": types, "candidates": candidates}
-    result = _chat_json(api_key, _RANK_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _RANK_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -221,15 +281,15 @@ _SUMMARY_SYSTEM = (
 
 
 def business_summary(
-    api_key: str | None, stats: dict, context: dict | None = None
+    settings: AISettings, stats: dict, context: dict | None = None
 ) -> str | None:
-    if not is_available(api_key):
+    if not settings.available:
         return None
     payload = {
         "summary_stats": stats,
         "dataset_context": context or None,
     }
-    text = _chat(api_key, _SUMMARY_SYSTEM, json.dumps(payload))
+    text = _chat(settings, _SUMMARY_SYSTEM, json.dumps(payload))
     return text.strip() if text else None
 
 
@@ -258,7 +318,7 @@ _CLEANING_SYSTEM = (
 
 
 def review_cleaning_fixes(
-    api_key: str | None, candidates: list[dict]
+    settings: AISettings, candidates: list[dict]
 ) -> dict[str, dict] | None:
     """LLM decision + justification for each deterministic cleaning candidate.
 
@@ -266,7 +326,7 @@ def review_cleaning_fixes(
     LLM decided on; any id not present keeps its deterministic default action.
     Returns None if AI is unavailable/fails, so callers can just use defaults.
     """
-    if not is_available(api_key) or not candidates:
+    if not settings.available or not candidates:
         return None
     payload = [
         {
@@ -275,7 +335,7 @@ def review_cleaning_fixes(
         }
         for c in candidates
     ]
-    result = _chat_json(api_key, _CLEANING_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _CLEANING_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -327,7 +387,7 @@ _CONSISTENCY_SYSTEM = (
 )
 
 
-def propose_consistency_rules(api_key: str | None, profile: dict) -> list[dict] | None:
+def propose_consistency_rules(settings: AISettings, profile: dict) -> list[dict] | None:
     """LLM-proposed cross-column rules, validated against real column names.
 
     The LLM only proposes WHAT relationship to check, from a fixed
@@ -335,7 +395,7 @@ def propose_consistency_rules(api_key: str | None, profile: dict) -> list[dict] 
     actual evaluation against the real DataFrame, so the LLM never asserts a
     violation itself, only points at what to look at.
     """
-    if not is_available(api_key):
+    if not settings.available:
         return None
     payload = {
         "columns": [
@@ -344,7 +404,7 @@ def propose_consistency_rules(api_key: str | None, profile: dict) -> list[dict] 
         ],
         "sample_rows": profile["sample_rows"],
     }
-    result = _chat_json(api_key, _CONSISTENCY_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _CONSISTENCY_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -543,7 +603,7 @@ def _check_filter_spec(spec, types) -> dict | None:
 
 
 def assistant_turn(
-    api_key: str | None,
+    settings: AISettings,
     message: str,
     types: dict[str, str],
     dashboard: list[dict],
@@ -565,7 +625,7 @@ def assistant_turn(
         "message": ("Sorry — I couldn't process that just now. Please try "
                     "rephrasing, or use the manual controls in the sidebar."),
     }
-    if not is_available(api_key) or not message.strip():
+    if not settings.available or not message.strip():
         return fallback
 
     payload = {
@@ -575,7 +635,7 @@ def assistant_turn(
         "history": (history or [])[-8:],
         "user_message": message.strip()[:400],
     }
-    result = _chat_json(api_key, _ASSISTANT_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _ASSISTANT_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return fallback
 
@@ -731,19 +791,117 @@ _INTERPRET_SYSTEM_WITH_CONTEXT = (
 
 
 def interpret_chart(
-    api_key: str | None, title: str, data: dict, context: dict | None = None
+    settings: AISettings, title: str, data: dict, context: dict | None = None
 ) -> str | None:
     """2-3 sentence description of a chart's aggregates, or None on failure.
 
     Without context: purely descriptive. With context: explains why the
     chart matters for the user's stated business question/focus.
     """
-    if not is_available(api_key) or not data:
+    if not settings.available or not data:
         return None
     if context:
         payload = {"title": title, "data": data, "dataset_context": context}
-        text = _chat(api_key, _INTERPRET_SYSTEM_WITH_CONTEXT, json.dumps(payload))
+        text = _chat(settings, _INTERPRET_SYSTEM_WITH_CONTEXT, json.dumps(payload))
     else:
         payload = {"title": title, "data": data}
-        text = _chat(api_key, _INTERPRET_SYSTEM, json.dumps(payload))
+        text = _chat(settings, _INTERPRET_SYSTEM, json.dumps(payload))
     return text.strip()[:600] if text else None
+
+
+def _fmt_period(period: str) -> str:
+    """'2024-01-01' -> 'Jan 2024' for a month boundary, else the raw string."""
+    try:
+        y, m, d = (int(p) for p in period.split("-"))
+        if d == 1:
+            return date(y, m, 1).strftime("%b %Y")
+    except (ValueError, AttributeError):
+        pass
+    return period
+
+
+def _correlation_strength(corr: float) -> str:
+    mag = abs(corr)
+    strength = "strong" if mag >= 0.7 else "moderate" if mag >= 0.3 else "weak"
+    return f"{strength} {'positive' if corr >= 0 else 'negative'}"
+
+
+def fallback_chart_interpretation(data: dict) -> str:
+    """Deterministic chart description built from the same aggregates the LLM
+    would receive — used when AI is unavailable or a call fails, so
+    'Interpret' always returns something useful instead of an apology."""
+    kind = data.get("chart")
+
+    if kind == "line":
+        metric, agg = data.get("metric", "this metric"), data.get("aggregation", "sum")
+        first, last, peak, low = (
+            data.get("first"), data.get("last"), data.get("peak"), data.get("low")
+        )
+        parts = []
+        if first and last:
+            direction = ("rose" if last[1] > first[1]
+                         else "fell" if last[1] < first[1] else "held steady")
+            parts.append(
+                f"{metric} ({agg}) {direction} from {first[1]:,} in "
+                f"{_fmt_period(first[0])} to {last[1]:,} in {_fmt_period(last[0])}."
+            )
+        if peak and low:
+            parts.append(
+                f"It peaked at {peak[1]:,} in {_fmt_period(peak[0])} and was "
+                f"lowest at {low[1]:,} in {_fmt_period(low[0])}."
+            )
+        return " ".join(parts) or f"No usable {metric} data points to summarize."
+
+    if kind == "bar":
+        cats = data.get("categories") or []
+        metric, by, agg = (
+            data.get("metric", "this metric"), data.get("by", "category"),
+            data.get("aggregation", "sum")
+        )
+        if not cats:
+            return f"No categories to summarize for {metric} by {by}."
+        top = cats[0]
+        if agg == "count":
+            parts = [f"By {by}, {top['name']} leads at {top['share_pct']}% "
+                     f"of rows ({top['value']:,})."]
+        else:
+            parts = [f"By {by}, {metric} ({agg}) is led by {top['name']} at "
+                     f"{top['share_pct']}% ({top['value']:,})."]
+        if len(cats) > 1:
+            parts.append(f"{cats[1]['name']} follows at {cats[1]['share_pct']}%.")
+        if len(cats) > 2:
+            parts.append(f"{len(cats)} categories are shown in total.")
+        return " ".join(parts)
+
+    if kind == "scatter":
+        x, y = data.get("x", "x"), data.get("y", "y")
+        corr = data.get("correlation", 0)
+        parts = [
+            f"Across {data.get('points_count', 0):,} rows, {x} and {y} show a "
+            f"{_correlation_strength(corr)} correlation ({corr:+.2f})."
+        ]
+        x_range, y_range = data.get("x_range"), data.get("y_range")
+        if x_range and y_range:
+            parts.append(
+                f"{x} ranges from {x_range[0]:,} to {x_range[1]:,}; {y} ranges "
+                f"from {y_range[0]:,} to {y_range[1]:,}."
+            )
+        return " ".join(parts)
+
+    if kind == "histogram":
+        metric = data.get("metric", "this metric")
+        bins = data.get("bins") or []
+        count = data.get("values_count", 0)
+        parts = [
+            f"{metric} across {count:,} values has a mean of "
+            f"{data.get('mean', 0):,} and a median of {data.get('median', 0):,}."
+        ]
+        if bins:
+            busiest = max(bins, key=lambda b: b["count"])
+            parts.append(
+                f"Most values fall between {busiest['from']:,} and "
+                f"{busiest['to']:,} ({busiest['count']:,} of {count:,})."
+            )
+        return " ".join(parts)
+
+    return "This chart's aggregates aren't available to summarize right now."
