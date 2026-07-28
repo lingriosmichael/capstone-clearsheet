@@ -11,12 +11,13 @@ focus on:
 - how the dashboard state is assembled
 - where AI is used and where it is explicitly not used
 
-The implementation is centered around four modules:
+The implementation is centered around five modules:
 
 - `app.py`: Streamlit UI, session state, and dashboard assembly
 - `charts.py`: chart-spec generation, validation, and Plotly figure creation
 - `profiling.py`: deterministic pandas-based data preparation and summary stats
-- `ai.py`: optional AI ranking, retitling, and summary narration
+- `ai.py`: optional AI ranking, retitling, and summary narration (provider-agnostic)
+- `providers.py`: the Groq/OpenAI adapter layer `ai.py` calls through
 - `views.py`: deterministic filter and query execution used by the assistant
 
 
@@ -53,12 +54,16 @@ The implementation is centered around four modules:
 
 ### Optional AI
 
-- `groq` SDK
+- `providers.py` — a shared adapter over the `groq` and `openai` SDKs (both
+  mirror the same chat-completions call/response shape), selected at
+  runtime via `ai.AISettings`:
   - schema commentary
   - chart ranking and retitling
   - plain-language summary generation
   - dashboard chat intent parsing
   - chart interpretation text
+  - per-provider rate-limit/token telemetry, surfaced as the sidebar AI
+    capacity bar
 
 AI is not used to compute metrics, aggregations, axes, or plotted values.
 
@@ -787,16 +792,54 @@ Flow:
 2. `charts.chart_data_summary(...)` computes a deterministic summary payload for
    that chart under the current filters.
 3. `ai.interpret_chart(...)` turns only that provided payload into 2-3
-   sentences.
-4. The text is cached by `chart spec + active filters`.
+   sentences (with dataset context, if any is set, it explains *why* the
+   chart matters instead of only describing it).
+4. If the AI call is unavailable or fails, `ai.fallback_chart_interpretation(...)`
+   builds a deterministic description from the same payload — one branch per
+   chart kind (line: trend + peak/low; bar: leading category + share;
+   scatter: correlation strength/direction + ranges; histogram: mean/median +
+   busiest bin) — so `Interpret` never just apologizes.
+5. The text is cached by `chart spec + active filters + dataset context`,
+   tagged with whether it came from the model or the fallback so the UI can
+   show an "AI" or "Data" pill accordingly.
 
-This is descriptive only. The AI does not inspect raw rows or compute
-aggregates itself.
+This is descriptive only. Neither the AI path nor the fallback inspects raw
+rows or computes aggregates itself — both only reformat what
+`chart_data_summary(...)` already computed.
+
+
+## AI Provider Selection and Capacity Telemetry
+
+The active AI provider is not fixed at deploy time only — it's a per-session
+choice, visible in the sidebar across all three wizard steps:
+
+- `app.py` derives a deploy-time default from `AI_PROVIDER` in
+  `secrets.toml` (falling back to `config.DEFAULT_AI_PROVIDER` if unset or
+  unrecognized), then a sidebar dropdown lets the running session override
+  it via `st.session_state["ai_provider"]`.
+- Every `ai.py` public function takes an `AISettings` (api key + provider
+  name) instead of a bare key, so switching providers requires no plumbing
+  beyond that one session-state value — see "Module Responsibilities
+  Summary" below.
+- `ai.last_quota(provider)` is keyed by provider name rather than a single
+  global. This became necessary once the provider turned into a runtime
+  choice: Groq's and OpenAI's daily request allowances are independent
+  numbers, and a single shared snapshot would show one vendor's numbers
+  under the other's label right after a switch.
+- The sidebar's "AI capacity today" bar renders from that snapshot: percent
+  remaining (always suffixed "remaining", never a bare percentage, so it
+  can't be misread as usage), requests left of the daily limit, a reset
+  countdown, and a session token estimate. It reflects the *last completed
+  call*, not a live ticker, and only updates on the next Streamlit rerun.
+- Switching providers resets the session token estimate (Groq and OpenAI
+  tokens aren't the same unit) but does **not** clear either provider's
+  quota snapshot — switching back to a provider already used in this
+  session still shows its real numbers, not a blank state.
 
 
 ## Error Handling and Fallbacks
 
-### No AI key
+### No AI key / provider call fails
 
 The dashboard still works:
 
@@ -805,6 +848,22 @@ The dashboard still works:
 - visible defaults still work
 - summary uses deterministic fallback text
 - structured summary context is still used by that fallback
+- chart interpretation falls back to `ai.fallback_chart_interpretation(...)`
+  instead of showing nothing
+
+`ai.AISettings.available` gates every AI call; whether it's false because no
+key is configured for the active provider, or a call raised (rate limit,
+timeout, unsupported parameter for that model), the fallback path is
+identical — the caller never has to distinguish "no key" from "key present
+but the call failed."
+
+### Unknown or misconfigured provider
+
+If `AI_PROVIDER` in `secrets.toml` doesn't match a name in
+`config.AI_MODELS`, `app.py` falls back to `config.DEFAULT_AI_PROVIDER`
+rather than silently leaving AI in a broken "on but never works" state. A
+provider selected in the sidebar without its matching API key configured
+behaves like any other missing-key case above.
 
 ### Bad AI output
 
@@ -944,9 +1003,27 @@ More specifically:
 - optionally reorders and retitles chart specs
 - optionally writes summary prose
 - optionally parses assistant chat intents
-- optionally writes chart interpretations
+- optionally writes chart interpretations, with a deterministic fallback
+  (`fallback_chart_interpretation`) when the call is unavailable or fails
 - uses structured summary context for framing when present
+- holds `AISettings` (api key + active provider) and threads it through
+  every public function — never reads `st.secrets` itself
+- delegates the actual HTTP call/response shape to `providers.py`; tracks a
+  per-provider rate-limit/token snapshot for the sidebar capacity bar
 - never computes chart data
+
+### `providers.py`
+
+- defines `AIProvider`, the interface every vendor adapter implements
+- `_OpenAICompatibleProvider` holds the call/parse logic shared by Groq and
+  OpenAI (both SDKs mirror the same request/response shape); per-vendor
+  quirks (e.g. OpenAI's newer models requiring `max_completion_tokens`
+  instead of `max_tokens`, and rejecting a custom `temperature`) are
+  expressed as small overridable class attributes, not duplicated methods
+- normalizes rate-limit headers into a single `{req_limit, req_remaining,
+  req_reset_s}` shape regardless of vendor
+- `build_provider(name, api_key, timeout)` is the only construction point —
+  adding a vendor means one new subclass plus one registry entry
 
 ### `views.py`
 
@@ -975,6 +1052,9 @@ points are:
    - expand the assistant's intent vocabulary safely
 7. `views.run_query(...)`
    - support richer deterministic question types
+8. `providers.py` — subclass `AIProvider` (or `_OpenAICompatibleProvider` for
+   any other OpenAI-shaped SDK) and add one line to its registry
+   - add a new AI vendor without touching `ai.py`, prompts, or app logic
 
 The main architectural rule worth keeping is the current one:
 

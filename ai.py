@@ -16,6 +16,7 @@ import re
 import sys
 import threading
 from dataclasses import dataclass
+from datetime import date
 
 from config import (
     AI_MAX_RETRIES,
@@ -50,26 +51,30 @@ class AISettings:
 #
 # Every provider returns its daily request budget and reset countdown in
 # response headers (providers.py normalizes this per-vendor). We snapshot the
-# most recent one here and expose it to app.py, which renders the sidebar
-# capacity bar. This module never imports Streamlit, so the data crosses the
-# boundary as a plain dict + a drainable token counter rather than by writing
-# session state directly.
+# most recent one per provider here and expose it to app.py, which renders the
+# sidebar capacity bar. This module never imports Streamlit, so the data
+# crosses the boundary as a plain dict + a drainable token counter rather than
+# by writing session state directly.
 #
 # Streamlit runs each session's script in its own thread, so these globals are
-# shared across concurrent users of one process. _LAST_QUOTA is org-scoped by
-# design (the provider's limit is per-org, not per-session) so cross-session
-# visibility is expected. _PENDING_TOKENS is protected by a lock purely to
-# avoid a lost update if two sessions call _capture_quota at the same instant.
+# shared across concurrent users of one process. _LAST_QUOTA is keyed by
+# provider name and org-scoped by design (a provider's limit is per-org, not
+# per-session) so cross-session visibility within the same provider is
+# expected — but the provider itself is a per-session runtime choice (see
+# app.py's sidebar selector), so one vendor's snapshot must never bleed into
+# another's. _PENDING_TOKENS is protected by a lock purely to avoid a lost
+# update if two sessions call _capture_quota at the same instant.
 # --------------------------------------------------------------------------- #
-_LAST_QUOTA: dict | None = None   # snapshot from the most recent AI response
-_PENDING_TOKENS = 0               # tokens billed since the last drain (see app.py)
+_LAST_QUOTA: dict[str, dict] = {}  # provider -> snapshot from its most recent response
+_PENDING_TOKENS = 0                # tokens billed since the last drain (see app.py)
 _TOKENS_LOCK = threading.Lock()
 
 
-def last_quota() -> dict | None:
-    """Rate-limit snapshot from the most recent AI call, or None if no call
-    has happened yet this process. Org-scoped and point-in-time."""
-    return _LAST_QUOTA
+def last_quota(provider: str) -> dict | None:
+    """Rate-limit snapshot from the most recent call to this provider, or
+    None if no call to it has happened yet this process. Org-scoped and
+    point-in-time."""
+    return _LAST_QUOTA.get(provider)
 
 
 def drain_pending_tokens() -> int:
@@ -81,16 +86,16 @@ def drain_pending_tokens() -> int:
     return n
 
 
-def _capture_quota(result: ChatResult) -> None:
+def _capture_quota(provider: str, result: ChatResult) -> None:
     """Read token usage + rate-limit snapshot off a ChatResult. Never raises:
     telemetry must not break an otherwise-working AI call."""
-    global _LAST_QUOTA, _PENDING_TOKENS
+    global _PENDING_TOKENS
     try:
         if result.used_tokens:
             with _TOKENS_LOCK:
                 _PENDING_TOKENS += result.used_tokens
         if result.quota:
-            _LAST_QUOTA = result.quota
+            _LAST_QUOTA[provider] = result.quota
     except Exception as e:
         print(f"[AI DEBUG] quota capture failed: {type(e).__name__}: {e}",
               file=sys.stderr)
@@ -115,13 +120,13 @@ def _chat(settings: AISettings, system: str, user: str,
         if json_mode:
             try:
                 result = provider.chat(model, messages, json_mode=True)
-                _capture_quota(result)
+                _capture_quota(settings.provider, result)
                 return result.text
             except Exception as e:
                 print(f"[AI DEBUG] json-mode call failed: "
                       f"{type(e).__name__}: {e}", file=sys.stderr)
         result = provider.chat(model, messages)
-        _capture_quota(result)
+        _capture_quota(settings.provider, result)
         return result.text
     except Exception as e:
         print(f"[AI DEBUG] chat call failed: {type(e).__name__}: {e}",
@@ -802,3 +807,101 @@ def interpret_chart(
         payload = {"title": title, "data": data}
         text = _chat(settings, _INTERPRET_SYSTEM, json.dumps(payload))
     return text.strip()[:600] if text else None
+
+
+def _fmt_period(period: str) -> str:
+    """'2024-01-01' -> 'Jan 2024' for a month boundary, else the raw string."""
+    try:
+        y, m, d = (int(p) for p in period.split("-"))
+        if d == 1:
+            return date(y, m, 1).strftime("%b %Y")
+    except (ValueError, AttributeError):
+        pass
+    return period
+
+
+def _correlation_strength(corr: float) -> str:
+    mag = abs(corr)
+    strength = "strong" if mag >= 0.7 else "moderate" if mag >= 0.3 else "weak"
+    return f"{strength} {'positive' if corr >= 0 else 'negative'}"
+
+
+def fallback_chart_interpretation(data: dict) -> str:
+    """Deterministic chart description built from the same aggregates the LLM
+    would receive — used when AI is unavailable or a call fails, so
+    'Interpret' always returns something useful instead of an apology."""
+    kind = data.get("chart")
+
+    if kind == "line":
+        metric, agg = data.get("metric", "this metric"), data.get("aggregation", "sum")
+        first, last, peak, low = (
+            data.get("first"), data.get("last"), data.get("peak"), data.get("low")
+        )
+        parts = []
+        if first and last:
+            direction = ("rose" if last[1] > first[1]
+                         else "fell" if last[1] < first[1] else "held steady")
+            parts.append(
+                f"{metric} ({agg}) {direction} from {first[1]:,} in "
+                f"{_fmt_period(first[0])} to {last[1]:,} in {_fmt_period(last[0])}."
+            )
+        if peak and low:
+            parts.append(
+                f"It peaked at {peak[1]:,} in {_fmt_period(peak[0])} and was "
+                f"lowest at {low[1]:,} in {_fmt_period(low[0])}."
+            )
+        return " ".join(parts) or f"No usable {metric} data points to summarize."
+
+    if kind == "bar":
+        cats = data.get("categories") or []
+        metric, by, agg = (
+            data.get("metric", "this metric"), data.get("by", "category"),
+            data.get("aggregation", "sum")
+        )
+        if not cats:
+            return f"No categories to summarize for {metric} by {by}."
+        top = cats[0]
+        if agg == "count":
+            parts = [f"By {by}, {top['name']} leads at {top['share_pct']}% "
+                     f"of rows ({top['value']:,})."]
+        else:
+            parts = [f"By {by}, {metric} ({agg}) is led by {top['name']} at "
+                     f"{top['share_pct']}% ({top['value']:,})."]
+        if len(cats) > 1:
+            parts.append(f"{cats[1]['name']} follows at {cats[1]['share_pct']}%.")
+        if len(cats) > 2:
+            parts.append(f"{len(cats)} categories are shown in total.")
+        return " ".join(parts)
+
+    if kind == "scatter":
+        x, y = data.get("x", "x"), data.get("y", "y")
+        corr = data.get("correlation", 0)
+        parts = [
+            f"Across {data.get('points_count', 0):,} rows, {x} and {y} show a "
+            f"{_correlation_strength(corr)} correlation ({corr:+.2f})."
+        ]
+        x_range, y_range = data.get("x_range"), data.get("y_range")
+        if x_range and y_range:
+            parts.append(
+                f"{x} ranges from {x_range[0]:,} to {x_range[1]:,}; {y} ranges "
+                f"from {y_range[0]:,} to {y_range[1]:,}."
+            )
+        return " ".join(parts)
+
+    if kind == "histogram":
+        metric = data.get("metric", "this metric")
+        bins = data.get("bins") or []
+        count = data.get("values_count", 0)
+        parts = [
+            f"{metric} across {count:,} values has a mean of "
+            f"{data.get('mean', 0):,} and a median of {data.get('median', 0):,}."
+        ]
+        if bins:
+            busiest = max(bins, key=lambda b: b["count"])
+            parts.append(
+                f"Most values fall between {busiest['from']:,} and "
+                f"{busiest['to']:,} ({busiest['count']:,} of {count:,})."
+            )
+        return " ".join(parts)
+
+    return "This chart's aggregates aren't available to summarize right now."

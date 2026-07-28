@@ -75,15 +75,32 @@ def _parse_quota_headers(headers) -> dict | None:
 
 
 class _OpenAICompatibleProvider(AIProvider):
-    """Shared call/response plumbing for any SDK shaped like openai-python."""
+    """Shared call/response plumbing for any SDK shaped like openai-python.
+
+    _max_tokens_param and _send_temperature exist because OpenAI's newer
+    "reasoning" models (e.g. its gpt-5 family) diverge from the classic
+    chat-completions contract: they reject the legacy max_tokens outright
+    (max_completion_tokens instead) and only accept the default temperature
+    (no custom value at all). Groq's endpoint still expects the classic
+    contract. Overriding these two class attributes per-vendor keeps the call
+    shape shared without forcing every vendor onto the same wire format.
+    """
+
+    _max_tokens_param = "max_tokens"
+    _send_temperature = True
 
     def __init__(self, client):
         self._client = client
 
     def chat(self, model, messages, *, json_mode=False, max_tokens=2000,
              temperature=0.3) -> ChatResult:
-        kwargs = dict(model=model, max_tokens=max_tokens, temperature=temperature,
-                      messages=messages)
+        kwargs = {
+            "model": model,
+            self._max_tokens_param: max_tokens,
+            "messages": messages,
+        }
+        if self._send_temperature:
+            kwargs["temperature"] = temperature
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
         raw = self._client.chat.completions.with_raw_response.create(**kwargs)
@@ -107,6 +124,8 @@ class GroqProvider(_OpenAICompatibleProvider):
 
 class OpenAIProvider(_OpenAICompatibleProvider):
     name = "openai"
+    _max_tokens_param = "max_completion_tokens"
+    _send_temperature = False  # reasoning-tier models (e.g. gpt-5 family) only accept the default (1)
 
     def __init__(self, api_key: str, timeout: float):
         from openai import OpenAI  # lazy import: app still runs if SDK is absent
