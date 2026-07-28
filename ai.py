@@ -15,53 +15,59 @@ import json
 import re
 import sys
 import threading
+from dataclasses import dataclass
 
 from config import (
+    AI_MAX_RETRIES,
+    AI_MODELS,
+    AI_TIMEOUT_SECONDS,
     DEFAULT_CHART_COUNT,
     FINAL_TYPES,
-    GROQ_MAX_RETRIES,
-    GROQ_MODEL,
-    GROQ_TIMEOUT_SECONDS,
 )
+from providers import ChatResult, build_provider
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?|```", re.IGNORECASE)
 
 
 # --------------------------------------------------------------------------- #
-# Client plumbing
+# Settings
 # --------------------------------------------------------------------------- #
-def is_available(api_key: str | None) -> bool:
-    return bool(api_key and api_key.strip())
+@dataclass(frozen=True)
+class AISettings:
+    """Everything ai.py needs to reach the configured LLM provider. Built once
+    in app.py (the only place allowed to read st.secrets) and threaded through
+    every public function here, the same way a bare api_key used to be."""
+    api_key: str | None
+    provider: str
 
-
-def _client(api_key: str):
-    from groq import Groq  # lazy import: app still runs if SDK is absent
-
-    return Groq(api_key=api_key, timeout=GROQ_TIMEOUT_SECONDS)
+    @property
+    def available(self) -> bool:
+        return bool(self.api_key and self.api_key.strip())
 
 
 # --------------------------------------------------------------------------- #
 # Rate-limit telemetry
 #
-# Groq returns the daily request budget and its reset countdown in response
-# headers. We snapshot the most recent one here and expose it to app.py, which
-# renders the sidebar capacity bar. This module never imports Streamlit, so the
-# data crosses the boundary as a plain dict + a drainable token counter rather
-# than by writing session state directly.
+# Every provider returns its daily request budget and reset countdown in
+# response headers (providers.py normalizes this per-vendor). We snapshot the
+# most recent one here and expose it to app.py, which renders the sidebar
+# capacity bar. This module never imports Streamlit, so the data crosses the
+# boundary as a plain dict + a drainable token counter rather than by writing
+# session state directly.
 #
 # Streamlit runs each session's script in its own thread, so these globals are
 # shared across concurrent users of one process. _LAST_QUOTA is org-scoped by
-# design (Groq's limit is per-org, not per-session) so cross-session visibility
-# is expected. _PENDING_TOKENS is protected by a lock purely to avoid a lost
-# update if two sessions call _capture_quota at the same instant.
+# design (the provider's limit is per-org, not per-session) so cross-session
+# visibility is expected. _PENDING_TOKENS is protected by a lock purely to
+# avoid a lost update if two sessions call _capture_quota at the same instant.
 # --------------------------------------------------------------------------- #
-_LAST_QUOTA: dict | None = None   # snapshot from the most recent Groq response
+_LAST_QUOTA: dict | None = None   # snapshot from the most recent AI response
 _PENDING_TOKENS = 0               # tokens billed since the last drain (see app.py)
 _TOKENS_LOCK = threading.Lock()
 
 
 def last_quota() -> dict | None:
-    """Rate-limit snapshot from the most recent Groq call, or None if no call
+    """Rate-limit snapshot from the most recent AI call, or None if no call
     has happened yet this process. Org-scoped and point-in-time."""
     return _LAST_QUOTA
 
@@ -75,51 +81,22 @@ def drain_pending_tokens() -> int:
     return n
 
 
-_RESET_RE = re.compile(
-    r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?"
-    r"(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?"
-)
-
-
-def _parse_reset(value: str | None) -> float | None:
-    """Groq reset headers look like '2m59.56s', '7.66s', '1h3m', '500ms'.
-    Return seconds, or None if unparseable."""
-    if not value:
-        return None
-    m = _RESET_RE.fullmatch(value.strip())
-    if not m or not any(m.groups()):
-        return None
-    h, mi, s, ms = (float(g) if g else 0.0 for g in m.groups())
-    return h * 3600 + mi * 60 + s + ms / 1000
-
-
-def _to_int(value: str | None) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _capture_quota(headers, completion) -> None:
-    """Read rate-limit headers + token usage into the snapshot. Never raises:
+def _capture_quota(result: ChatResult) -> None:
+    """Read token usage + rate-limit snapshot off a ChatResult. Never raises:
     telemetry must not break an otherwise-working AI call."""
     global _LAST_QUOTA, _PENDING_TOKENS
     try:
-        used = getattr(getattr(completion, "usage", None), "total_tokens", None)
-        if used:
+        if result.used_tokens:
             with _TOKENS_LOCK:
-                _PENDING_TOKENS += used
-        _LAST_QUOTA = {
-            "req_limit":     _to_int(headers.get("x-ratelimit-limit-requests")),
-            "req_remaining": _to_int(headers.get("x-ratelimit-remaining-requests")),
-            "req_reset_s":   _parse_reset(headers.get("x-ratelimit-reset-requests")),
-        }
+                _PENDING_TOKENS += result.used_tokens
+        if result.quota:
+            _LAST_QUOTA = result.quota
     except Exception as e:
         print(f"[AI DEBUG] quota capture failed: {type(e).__name__}: {e}",
               file=sys.stderr)
 
 
-def _chat(api_key: str, system: str, user: str,
+def _chat(settings: AISettings, system: str, user: str,
           json_mode: bool = False) -> str | None:
     """One chat completion; returns raw text or None on any failure.
 
@@ -128,31 +105,24 @@ def _chat(api_key: str, system: str, user: str,
     silently fall back to a plain call so nothing new can break.
     """
     try:
-        client = _client(api_key)
-        kwargs = dict(
-            model=GROQ_MODEL,
-            max_tokens=2000,
-            temperature=0.3,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        )
-        create = client.chat.completions.with_raw_response.create
+        provider = build_provider(settings.provider, settings.api_key,
+                                   AI_TIMEOUT_SECONDS)
+        model = AI_MODELS[settings.provider]
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
         if json_mode:
             try:
-                raw = create(
-                    response_format={"type": "json_object"}, **kwargs)
-                completion = raw.parse()
-                _capture_quota(raw.headers, completion)
-                return completion.choices[0].message.content
+                result = provider.chat(model, messages, json_mode=True)
+                _capture_quota(result)
+                return result.text
             except Exception as e:
                 print(f"[AI DEBUG] json-mode call failed: "
                       f"{type(e).__name__}: {e}", file=sys.stderr)
-        raw = create(**kwargs)
-        completion = raw.parse()
-        _capture_quota(raw.headers, completion)
-        return completion.choices[0].message.content
+        result = provider.chat(model, messages)
+        _capture_quota(result)
+        return result.text
     except Exception as e:
         print(f"[AI DEBUG] chat call failed: {type(e).__name__}: {e}",
               file=sys.stderr)
@@ -177,11 +147,11 @@ def _extract_json(raw: str) -> dict | list | None:
     return None
 
 
-def _chat_json(api_key: str, system: str, user: str) -> dict | list | None:
+def _chat_json(settings: AISettings, system: str, user: str) -> dict | list | None:
     """Chat expecting strict JSON. JSON mode + tolerant parsing, retries
     once, else None."""
-    for _ in range(1 + GROQ_MAX_RETRIES):
-        raw = _chat(api_key, system, user, json_mode=True)
+    for _ in range(1 + AI_MAX_RETRIES):
+        raw = _chat(settings, system, user, json_mode=True)
         if raw is None:
             continue
         result = _extract_json(raw)
@@ -208,9 +178,9 @@ _SCHEMA_SYSTEM = (
 )
 
 
-def review_schema(api_key: str | None, profile: dict) -> dict | None:
+def review_schema(settings: AISettings, profile: dict) -> dict | None:
     """LLM commentary on the pandas profile. Returns validated dict or None."""
-    if not is_available(api_key):
+    if not settings.available:
         return None
     payload = {
         "row_count": profile["row_count"],
@@ -222,7 +192,7 @@ def review_schema(api_key: str | None, profile: dict) -> dict | None:
         "issues": profile["issues"],
         "sample_rows": profile["sample_rows"],
     }
-    result = _chat_json(api_key, _SCHEMA_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _SCHEMA_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -261,13 +231,13 @@ _RANK_SYSTEM = (
 
 
 def rank_charts(
-    api_key: str | None, candidates: list[dict], types: dict[str, str]
+    settings: AISettings, candidates: list[dict], types: dict[str, str]
 ) -> list[dict] | None:
     """Return [{'id', 'title'}] for the AI's picks, or None for fallback."""
-    if not is_available(api_key) or not candidates:
+    if not settings.available or not candidates:
         return None
     payload = {"column_types": types, "candidates": candidates}
-    result = _chat_json(api_key, _RANK_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _RANK_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -294,10 +264,10 @@ _SUMMARY_SYSTEM = (
 )
 
 
-def business_summary(api_key: str | None, stats: dict) -> str | None:
-    if not is_available(api_key):
+def business_summary(settings: AISettings, stats: dict) -> str | None:
+    if not settings.available:
         return None
-    text = _chat(api_key, _SUMMARY_SYSTEM, json.dumps(stats))
+    text = _chat(settings, _SUMMARY_SYSTEM, json.dumps(stats))
     return text.strip() if text else None
 
 
@@ -326,7 +296,7 @@ _CLEANING_SYSTEM = (
 
 
 def review_cleaning_fixes(
-    api_key: str | None, candidates: list[dict]
+    settings: AISettings, candidates: list[dict]
 ) -> dict[str, dict] | None:
     """LLM decision + justification for each deterministic cleaning candidate.
 
@@ -334,7 +304,7 @@ def review_cleaning_fixes(
     LLM decided on; any id not present keeps its deterministic default action.
     Returns None if AI is unavailable/fails, so callers can just use defaults.
     """
-    if not is_available(api_key) or not candidates:
+    if not settings.available or not candidates:
         return None
     payload = [
         {
@@ -343,7 +313,7 @@ def review_cleaning_fixes(
         }
         for c in candidates
     ]
-    result = _chat_json(api_key, _CLEANING_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _CLEANING_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -395,7 +365,7 @@ _CONSISTENCY_SYSTEM = (
 )
 
 
-def propose_consistency_rules(api_key: str | None, profile: dict) -> list[dict] | None:
+def propose_consistency_rules(settings: AISettings, profile: dict) -> list[dict] | None:
     """LLM-proposed cross-column rules, validated against real column names.
 
     The LLM only proposes WHAT relationship to check, from a fixed
@@ -403,7 +373,7 @@ def propose_consistency_rules(api_key: str | None, profile: dict) -> list[dict] 
     actual evaluation against the real DataFrame, so the LLM never asserts a
     violation itself, only points at what to look at.
     """
-    if not is_available(api_key):
+    if not settings.available:
         return None
     payload = {
         "columns": [
@@ -412,7 +382,7 @@ def propose_consistency_rules(api_key: str | None, profile: dict) -> list[dict] 
         ],
         "sample_rows": profile["sample_rows"],
     }
-    result = _chat_json(api_key, _CONSISTENCY_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _CONSISTENCY_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
 
@@ -574,7 +544,7 @@ def _check_filter_spec(spec, types) -> dict | None:
 
 
 def assistant_turn(
-    api_key: str | None,
+    settings: AISettings,
     message: str,
     types: dict[str, str],
     dashboard: list[dict],
@@ -592,7 +562,7 @@ def assistant_turn(
         "message": ("Sorry — I couldn't process that just now. Please try "
                     "rephrasing, or use the manual controls in the sidebar."),
     }
-    if not is_available(api_key) or not message.strip():
+    if not settings.available or not message.strip():
         return fallback
 
     payload = {
@@ -602,7 +572,7 @@ def assistant_turn(
         "history": (history or [])[-8:],
         "user_message": message.strip()[:400],
     }
-    result = _chat_json(api_key, _ASSISTANT_SYSTEM, json.dumps(payload))
+    result = _chat_json(settings, _ASSISTANT_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return fallback
 
@@ -732,10 +702,10 @@ _INTERPRET_SYSTEM = (
 )
 
 
-def interpret_chart(api_key: str | None, title: str, data: dict) -> str | None:
+def interpret_chart(settings: AISettings, title: str, data: dict) -> str | None:
     """2-3 sentence description of a chart's aggregates, or None on failure."""
-    if not is_available(api_key) or not data:
+    if not settings.available or not data:
         return None
     payload = {"title": title, "data": data}
-    text = _chat(api_key, _INTERPRET_SYSTEM, json.dumps(payload))
+    text = _chat(settings, _INTERPRET_SYSTEM, json.dumps(payload))
     return text.strip()[:600] if text else None

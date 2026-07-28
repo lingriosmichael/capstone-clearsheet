@@ -639,12 +639,8 @@ def _fmt_duration(seconds: float | None) -> str | None:
     return "under 1m"
 
 
-_CAP_NOTE = ("Tracks ClearSheet's daily Groq request allowance — not how much "
-             "of your spreadsheet data is sent per request.")
-
-
 def ai_capacity(quota: dict | None, session_tokens: int = 0,
-                low_pct: float = 0.20) -> str:
+                low_pct: float = 0.20, provider_label: str = "your AI provider") -> str:
     """Sidebar AI-capacity panel driven by ai.last_quota().
 
     Shows requests remaining today (real, header-backed) plus its reset
@@ -654,7 +650,11 @@ def ai_capacity(quota: dict | None, session_tokens: int = 0,
 
     The headline number always says "remaining" explicitly (never a bare
     percentage) so it can't be misread as usage/exposure at a glance.
+    provider_label names the active backend (e.g. "Groq"/"OpenAI") so the
+    disclosure stays accurate no matter which one is configured.
     """
+    note = (f"Tracks ClearSheet's daily {provider_label} request allowance — "
+            "not how much of your spreadsheet data is sent per request.")
     limit = (quota or {}).get("req_limit")
     remaining = (quota or {}).get("req_remaining")
 
@@ -665,7 +665,7 @@ def ai_capacity(quota: dict | None, session_tokens: int = 0,
             f'<span class="cap-pct" style="color:{PALETTE["muted"]}">—</span></div>'
             '<div class="cap-track"><div class="cap-fill" style="width:0"></div></div>'
             '<div class="cap-sub">Available after your first AI request.</div>'
-            f'<div class="cap-note">{_CAP_NOTE}</div>'
+            f'<div class="cap-note">{note}</div>'
             '</div>'
         )
 
@@ -700,6 +700,6 @@ def ai_capacity(quota: dict | None, session_tokens: int = 0,
         f'<div class="cap-track"><div class="cap-fill {state}" '
         f'style="width:{pct_int}%"></div></div>'
         f'<div class="cap-sub">{sub}</div>{est}'
-        f'<div class="cap-note">{_CAP_NOTE}</div>'
+        f'<div class="cap-note">{note}</div>'
         '</div>'
     )

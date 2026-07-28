@@ -4,10 +4,24 @@ Everything that might need a quick change lives here, so tweaks
 (like Groq rotating its model lineup) are a one-line edit.
 """
 
-# --- Groq / AI ---------------------------------------------------------------
-GROQ_MODEL = "llama-3.3-70b-versatile"  # change here when Groq rotates models
-GROQ_TIMEOUT_SECONDS = 30
-GROQ_MAX_RETRIES = 1  # retries after a failed/unparseable response
+# --- AI provider ---------------------------------------------------------------
+DEFAULT_AI_PROVIDER = "groq"  # used if secrets.toml doesn't set AI_PROVIDER
+
+AI_MODELS = {  # change here when a vendor rotates models
+    "groq": "llama-3.3-70b-versatile",
+    "openai": "gpt-4o-mini",
+}
+AI_API_KEY_SECRETS = {  # provider -> the st.secrets key holding its API key
+    "groq": "GROQ_API_KEY",
+    "openai": "OPENAI_API_KEY",
+}
+AI_PROVIDER_LABELS = {  # provider -> display name for the sidebar capacity bar
+    "groq": "Groq",
+    "openai": "OpenAI",
+}
+
+AI_TIMEOUT_SECONDS = 30
+AI_MAX_RETRIES = 1  # retries after a failed/unparseable response
 
 # Requests-remaining share below which the sidebar capacity bar warns (amber).
 CAPACITY_LOW_PCT = 0.20
