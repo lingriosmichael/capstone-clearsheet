@@ -221,11 +221,13 @@ def build_figure(df: pd.DataFrame, spec: dict):
                      text=value_label)
         fig.update_traces(marker_color=PALETTE["green_deep"],
                           marker_line_width=0, width=0.55,
-                          texttemplate="%{x:~s}", textposition="outside",
+                          texttemplate="%{x:.3~s}", textposition="outside",
                           textfont=dict(size=11.5, color=PALETTE["muted"]),
                           cliponaxis=False,
                           hovertemplate="%{y}: %{x:,.0f}<extra></extra>")
-        fig.update_xaxes(griddash="dot", tickformat="~s", title=None)
+        x_max = float(plot_df[value_label].max())
+        fig.update_xaxes(griddash="dot", tickformat="~s", title=None,
+                         range=[0, x_max * 1.18])
         fig.update_yaxes(showgrid=False, title=None,
                          tickfont=dict(color=PALETTE["ink"], size=12.5))
 
