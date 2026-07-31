@@ -460,11 +460,15 @@ def prepare_cleaning_candidates(
 
 ACTION_LABELS = {
     "treat_as_missing": "Treat as missing",
+    "clip_to_valid_range": "Clip to valid range",
+    "impute_invalid_with_median": "Replace invalid values with median",
+    "scale_values": "Convert to the expected scale",
     "map_to_canonical": "Merge into the common value",
     "normalize_to_canonical": "Merge into the common format",
     "drop_duplicates": "Drop duplicate rows",
     "fill_mean": "Fill with mean",
     "fill_median": "Fill with median",
+    "fill_mode": "Fill with most common value",
     "drop_rows": "Drop affected rows",
     "cap_to_bounds": "Cap to IQR bounds",
     "parse_day_first": "Parse as day-first (DD/MM/YYYY)",
@@ -485,6 +489,7 @@ KIND_HEADINGS = {
     "semantic_category_merge": "Semantic category merges",
     "mixed_type": "Mixed data types",
     "missing_numeric": "Missing numeric values",
+    "missing_value": "Missing values",
     "outlier": "Statistical outliers",
     "mixed_date_format": "Ambiguous date formats",
     "range_violation": "Implausible values",
@@ -509,7 +514,7 @@ def render_cleaning_row(c: dict) -> None:
     with st.container(border=True):
         cols = st.columns([2, 5, 1, 1])
         with cols[0]:
-            st.markdown(f"**{c['column'] or 'All rows'}**")
+            st.markdown(f"**{c['column'] or 'Dataset-wide'}**")
         with cols[1]:
             st.write(c["description"])
             if recommended == "leave_as_is":
@@ -566,6 +571,14 @@ def _semantic_group_widget_key(candidates: list[dict]) -> str:
         item["value"] for item in first["detail"].get("cluster_members", [])
     ]
     payload = "|".join([str(first["column"]), canonical, *members])
+    return hashlib.md5(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _formatting_group_widget_key(candidates: list[dict]) -> str:
+    first = candidates[0]
+    canonical = first["detail"]["canonical_value"]
+    variants = sorted(c["detail"]["variant_value"] for c in candidates)
+    payload = "|".join([str(first["column"]), canonical, *variants])
     return hashlib.md5(payload.encode("utf-8")).hexdigest()[:12]
 
 
@@ -667,6 +680,110 @@ def render_semantic_merge_group(candidates: list[dict]) -> None:
                 if st.button(
                     "Cancel",
                     key=f"cancel_reject_semantic_{group_key}",
+                    use_container_width=True,
+                ):
+                    for cand in candidates:
+                        cand["status"] = "pending"
+                    st.rerun()
+        elif group_status == "applied":
+            with cols[2]:
+                st.caption("✅ Applied")
+        elif group_status == "rejected":
+            with cols[2]:
+                st.caption("↩ Left as-is")
+
+
+def render_formatting_variant_group(candidates: list[dict]) -> None:
+    """Render multiple formatting variants targeting the same canonical value."""
+    first = candidates[0]
+    canonical = first["detail"]["canonical_value"]
+    group_key = _formatting_group_widget_key(candidates)
+    recommended = [
+        c for c in candidates
+        if c["recommended_action"] == "normalize_to_canonical"
+    ]
+    statuses = {c.get("status", "pending") for c in candidates}
+    if "confirm_reject" in statuses:
+        group_status = "confirm_reject"
+    elif statuses == {"applied"}:
+        group_status = "applied"
+    elif statuses == {"rejected"}:
+        group_status = "rejected"
+    else:
+        group_status = "pending"
+
+    def apply_group_recommendation() -> None:
+        for cand in candidates:
+            cand["action"] = cand["recommended_action"]
+            cand["status"] = "applied"
+
+    def reject_group_recommendation() -> None:
+        for cand in candidates:
+            cand["action"] = "leave_as_is"
+            cand["status"] = "rejected"
+
+    with st.container(border=True):
+        cols = st.columns([2, 5, 1, 1])
+        with cols[0]:
+            st.markdown(f"**{first['column']}**")
+        with cols[1]:
+            variants = ", ".join(
+                f"{cand['detail']['variant_value']} ({cand['detail']['variant_count']})"
+                for cand in candidates
+            )
+            st.write(
+                f"Formatting variants can be normalized into **{canonical}**."
+            )
+            st.caption(f"Variants in this cluster: {variants}")
+            if recommended:
+                st.caption(
+                    f"🤖 Suggests: {ACTION_LABELS['normalize_to_canonical']} — "
+                    f"{first['reason']}"
+                )
+            else:
+                st.caption("🤖 No normalization recommended automatically.")
+
+        if not recommended:
+            with cols[2]:
+                st.caption("No fix needed")
+            return
+
+        if group_status == "pending":
+            with cols[2]:
+                if st.button(
+                    "Apply all",
+                    key=f"apply_formatting_{group_key}",
+                    use_container_width=True,
+                ):
+                    apply_group_recommendation()
+                    st.rerun()
+            with cols[3]:
+                if st.button(
+                    "Reject all",
+                    key=f"reject_formatting_{group_key}",
+                    use_container_width=True,
+                ):
+                    for cand in candidates:
+                        cand["status"] = "confirm_reject"
+                    st.rerun()
+        elif group_status == "confirm_reject":
+            with cols[1]:
+                st.warning(
+                    f"Leave all formatting variants in this cluster as-is instead of normalizing to '{canonical}'?"
+                )
+            with cols[2]:
+                if st.button(
+                    "Yes, reject",
+                    key=f"confirm_reject_formatting_{group_key}",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    reject_group_recommendation()
+                    st.rerun()
+            with cols[3]:
+                if st.button(
+                    "Cancel",
+                    key=f"cancel_reject_formatting_{group_key}",
                     use_container_width=True,
                 ):
                     for cand in candidates:
@@ -943,8 +1060,20 @@ def step_review() -> None:
                 "accept it, or reject it to leave that data as-is."
             )
             quick = [c for c in candidates if c["kind"] in QUICK_FIX_KINDS]
-            for c in quick:
+            quick_other = [c for c in quick if c["kind"] != "formatting_variant"]
+            for c in quick_other:
                 render_cleaning_row(c)
+
+            formatting_candidates = [
+                c for c in quick if c["kind"] == "formatting_variant"
+            ]
+            formatting_groups: dict[str, list[dict]] = {}
+            for c in formatting_candidates:
+                key = f"{c['column']}::{c['detail']['canonical_value']}"
+                formatting_groups.setdefault(key, []).append(c)
+            for grouped_candidates in formatting_groups.values():
+                render_formatting_variant_group(grouped_candidates)
+
             for kind, heading in KIND_HEADINGS.items():
                 kind_candidates = [c for c in candidates if c["kind"] == kind]
                 if not kind_candidates:
@@ -1015,15 +1144,28 @@ def step_review() -> None:
 
                 df_final = profiling.apply_schema(df_cleaned, schema)
                 types = profiling.schema_types(schema)
+                stats = profiling.compute_summary_stats(df_final, types)
 
                 # Heuristic candidates, validated against the real frame.
                 specs = [
                     s for s in charts.candidate_charts(df_final, types)
                     if charts.validate_spec(s, df_final)
                 ]
+                specs = charts.storyline_order(
+                    specs,
+                    stats,
+                    context=current_summary_context(),
+                    chart_count=config.DEFAULT_CHART_COUNT,
+                )
 
                 # AI ranking layer (optional): re-order/re-title picks.
-                picks = ai.rank_charts(AI_SETTINGS, specs, types)
+                picks = ai.rank_charts(
+                    AI_SETTINGS,
+                    specs,
+                    types,
+                    context=current_summary_context(),
+                    stats=stats,
+                )
                 if picks:
                     by_id = {s["id"]: s for s in specs}
                     ordered, seen = [], set()
@@ -1031,6 +1173,10 @@ def step_review() -> None:
                         spec = dict(by_id[p["id"]])
                         if p["title"]:
                             spec["title"] = p["title"]
+                        if p.get("subtitle"):
+                            spec["story_subtitle"] = p["subtitle"]
+                        if p.get("story_role"):
+                            spec["story_role"] = p["story_role"]
                         ordered.append(spec)
                         seen.add(p["id"])
                     ordered += [s for s in specs if s["id"] not in seen]
@@ -1038,13 +1184,7 @@ def step_review() -> None:
                 visible = [s["id"] for s in specs[: config.DEFAULT_CHART_COUNT]]
 
                 # Summary: AI narration of pandas-computed stats, or template.
-                stats = profiling.compute_summary_stats(df_final, types)
                 st.session_state.stats = stats
-                summary = ai.business_summary(AI_SETTINGS, stats)
-                st.session_state.summary_is_ai = summary is not None
-                st.session_state.summary_text = summary or ai.fallback_summary(
-                    stats
-                )
                 st.session_state.summary_cache = {}
                 store_base_summary(stats)
 
@@ -1088,10 +1228,16 @@ def current_types(df: pd.DataFrame) -> dict[str, str]:
 
 def dashboard_config(kpis: list[dict], specs: list[dict]) -> list[dict]:
     """Compact description of what's on screen, sent to the assistant."""
-    elements = [{"id": k["id"], "kind": "scorecard", "title": k["label"]}
+    elements = [{"id": k["id"], "kind": "scorecard", "title": k["label"],
+                 "visible": st.session_state.get(f"toggle_{k['id']}", True)}
                 for k in kpis]
     elements += [{"id": s["id"], "kind": "chart", "type": s["type"],
-                  "x": s.get("x"), "y": s.get("y"), "title": s["title"]}
+                  "x": s.get("x"), "y": s.get("y"), "title": s["title"],
+                  "agg": s.get("agg"), "bin_count": s.get("bin_count"),
+                  "sort": s.get("sort"), "top_n": s.get("top_n"),
+                  "orientation": s.get("orientation"),
+                  "time_grain": s.get("time_grain"),
+                  "visible": s["id"] in st.session_state.visible_charts}
                  for s in specs]
     return elements
 
@@ -1118,10 +1264,14 @@ def apply_chat_create(df: pd.DataFrame, spec: dict) -> str | None:
              "title": spec["title"]
              or (f"{spec['y']} by {spec['x']}" if spec["y"]
                  else f"Distribution of {spec['x']}")}
+    for key in ("bin_count", "sort", "top_n", "orientation", "time_grain"):
+        if spec.get(key) is not None:
+            chart[key] = spec.get(key)
     if not charts.validate_spec(chart, df):
-        cols = ", ".join(df.columns)
-        return (f"I couldn't build that chart with this data. "
-                f"Available columns: {cols}.")
+        return (
+            charts.spec_failure_reason(chart, df)
+            or "I couldn't build that chart with this data."
+        )
     st.session_state.custom_chart_count += 1
     st.session_state.chart_specs.append(chart)
     st.session_state.visible_charts.append(chart["id"])
@@ -1183,11 +1333,20 @@ def apply_chat_turn(df_full: pd.DataFrame, df_view: pd.DataFrame,
         if not views.validate_filter(spec, df_full):
             return ("That filter doesn't match the data. Available columns: "
                     + ", ".join(df_full.columns) + ".")
+        existing = st.session_state.filters
+        if spec in existing:
+            return "That filter is already active."
+        replaced = any(f.get("column") == spec["column"] for f in existing)
+        st.session_state.filters = [
+            f for f in existing if f.get("column") != spec["column"]
+        ]
         st.session_state.filters.append(spec)
         st.session_state.dash_undo = snap
         remaining = len(views.apply_filters(df_full, st.session_state.filters))
         if remaining == 0:
             reply += " Heads up: no rows match the active filters."
+        elif replaced and "updated" not in reply.lower():
+            reply = f"Updated the filter on {spec['column']}."
         return reply
 
     if intent == "reset":
@@ -1219,14 +1378,28 @@ def apply_chat_turn(df_full: pd.DataFrame, df_view: pd.DataFrame,
         st.session_state.dash_undo = snap
         return reply
 
+    if intent == "show":
+        target = spec["target_id"]
+        st.session_state[f"toggle_{target}"] = True
+        if target.startswith("kpi"):
+            st.session_state.hidden_kpis = [
+                k for k in st.session_state.hidden_kpis if k != target
+            ]
+        elif target not in st.session_state.visible_charts:
+            st.session_state.visible_charts.append(target)
+        st.session_state.dash_undo = snap
+        return reply
+
     if intent == "modify":
         target = spec["target_id"]
         for i, chart in enumerate(st.session_state.chart_specs):
             if chart["id"] == target:
                 candidate = {**chart, **spec["changes"], "id": target}
                 if not charts.validate_spec(candidate, df_full):
-                    return ("That change isn't possible with this data — "
-                            "the chart was left as it is.")
+                    return (
+                        charts.spec_failure_reason(candidate, df_full)
+                        or "That change isn't possible with this data."
+                    )
                 st.session_state.chart_specs[i] = candidate
                 st.session_state.dash_undo = snap
                 return reply

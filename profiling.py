@@ -19,30 +19,41 @@ from config import (
     CONSISTENCY_REL_TOLERANCE,
     DATE_AMBIGUITY_MIN_EVIDENCE,
     FINAL_TYPES,
+    HARD_RANGE_CLIP_MAX_RELATIVE_OVERSHOOT,
+    HARD_RANGE_MAX_SHARE,
     MIN_ROWS_FOR_CLEANING,
     MIXED_TYPE_MIN_BUCKET_COUNT,
     MIXED_TYPE_MIN_BUCKET_SHARE,
     MIXED_TYPE_SAMPLE_SIZE,
+    NON_NEGATIVE_NAME_HINTS,
+    OUTLIER_MAX_SHARE,
     PERCENTAGE_NAME_HINTS,
     RANGE_VIOLATION_MAX_SHARE,
+    RANGE_VIOLATION_DROP_ROWS_MAX_SHARE,
     RANGE_VIOLATION_MIN_MAJORITY_SHARE,
+    RATING_NAME_HINTS,
     SAMPLE_ROWS,
+    SCALE_INCONSISTENCY_MAX_SHARE,
     SEMANTIC_CATEGORY_MAX_UNIQUE_VALUES,
+    SEMANTIC_GENERIC_TOKENS,
     SEMANTIC_CATEGORY_MIN_CANONICAL_COUNT,
     SEMANTIC_CATEGORY_SHORT_CODE_MAX_LEN,
     SEMANTIC_CATEGORY_TOKEN_OVERLAP,
     SENTINEL_MAX_SHARE,
     SENTINEL_TOKENS,
+    SIGNED_MEASURE_HINTS,
     TYPO_MAX_UNIQUE_VALUES,
     TYPO_MAX_VARIANT_COUNT,
     TYPO_MAX_VARIANT_FREQUENCY_RATIO,
     TYPO_MIN_CANONICAL_COUNT,
     TYPO_SIMILARITY_THRESHOLD,
+    UNIT_INTERVAL_NAME_HINTS,
 )
 
 CURRENCY_RE = re.compile(r"^\s*[\$€£]?\s*-?[\d.,]+\s*[\$€£]?\s*$")
 CATEGORY_UNIQUE_LIMIT = 25  # object cols with <= this many uniques are categories
 SEMANTIC_STOPWORDS = frozenset({"and", "of", "the"})
+BOOLEAN_TEXT_VALUES = {"true", "false", "yes", "no", "y", "n", "0", "1"}
 
 # A numeric column that is integer-valued and (near-)unique per row is a row
 # identifier (PassengerId, user_id, order_no), not a measurable quantity. Such
@@ -75,7 +86,7 @@ def infer_column_type(series: pd.Series) -> tuple[str, str]:
 
     # Boolean-ish text
     lowered = set(sample.str.strip().str.lower().unique())
-    if lowered and lowered <= {"true", "false", "yes", "no", "y", "n", "0", "1"}:
+    if lowered and lowered <= BOOLEAN_TEXT_VALUES:
         return "boolean", "Text values look boolean (yes/no, true/false)."
 
     # Currency-formatted numbers ("$1,234.50")
@@ -92,8 +103,11 @@ def infer_column_type(series: pd.Series) -> tuple[str, str]:
         pass
 
     # Numbers stored as text
-    numeric = pd.to_numeric(sample.str.replace(",", "", regex=False), errors="coerce")
+    numeric = _coerce_number_series(sample)
     if numeric.notna().mean() >= 0.8:
+        unique_numeric = set(numeric.dropna().unique().tolist())
+        if unique_numeric and unique_numeric <= {0.0, 1.0}:
+            return "boolean", "Values look like binary 0/1 indicators."
         return "number", "Text values parse as numbers."
 
     if s.nunique() <= CATEGORY_UNIQUE_LIMIT:
@@ -115,6 +129,31 @@ def _is_integral(series: pd.Series) -> bool:
     return False
 
 
+def _coerce_number_series(series: pd.Series) -> pd.Series:
+    """Best-effort numeric coercion that tolerates currency and whitespace."""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+
+    text = series.where(series.notna(), np.nan).astype(str)
+    cleaned = text.str.replace(r"[\$€£,\s]", "", regex=True)
+    cleaned = cleaned.where(series.notna(), np.nan)
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def _numeric_series_for_column(series: pd.Series) -> pd.Series | None:
+    """Return a numeric view for inferred-number columns, else None."""
+    inferred, _ = infer_column_type(series)
+    if inferred != "number":
+        return None
+    return _coerce_number_series(series)
+
+
+def _inferred_type(df: pd.DataFrame, col: str) -> str:
+    """Convenience wrapper for detectors working from a dataframe."""
+    inferred, _ = infer_column_type(df[col])
+    return inferred
+
+
 def is_identifier_column(series: pd.Series) -> bool:
     """Heuristic: an integer-valued column that is (near-)unique per row is a
     row identifier (e.g. PassengerId, user_id), not a measurable quantity.
@@ -126,11 +165,18 @@ def is_identifier_column(series: pd.Series) -> bool:
     treated as an identifier; such a column is summed to something meaningless
     anyway, so a count is the safer default.
     """
-    s = series.dropna()
-    n = len(s)
-    if n < ID_MIN_ROWS or not _is_integral(s):
+    if pd.api.types.is_numeric_dtype(series):
+        numeric = pd.to_numeric(series, errors="coerce").dropna()
+    else:
+        numeric = _coerce_number_series(series).dropna()
+        non_null = int(series.notna().sum())
+        if non_null < ID_MIN_ROWS or numeric.notna().sum() / max(non_null, 1) < 0.8:
+            return False
+
+    n = len(numeric)
+    if n < ID_MIN_ROWS or not _is_integral(numeric):
         return False
-    return s.nunique() / n >= ID_UNIQUE_RATIO
+    return numeric.nunique() / n >= ID_UNIQUE_RATIO
 
 
 def identifier_columns(
@@ -140,6 +186,16 @@ def identifier_columns(
     identifiers. Used to keep IDs out of the measures that get summed."""
     cols = list(df.columns) if candidates is None else candidates
     return {c for c in cols if c in df.columns and is_identifier_column(df[c])}
+
+
+def _numeric_quality(series: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Return (numeric_values, affected_mask) for inferred-number columns."""
+    numeric = _numeric_series_for_column(series)
+    if numeric is None:
+        raise TypeError("Series is not inferred as numeric.")
+    invalid_text = series.notna() & numeric.isna()
+    affected = series.isna() | invalid_text
+    return numeric, affected
 
 
 # --------------------------------------------------------------------------- #
@@ -294,8 +350,18 @@ def _semantic_signals(a: str, b: str) -> dict | None:
 
     set_a, set_b = set(tokens_a), set(tokens_b)
     if set_a and set_b:
-        overlap = len(set_a & set_b) / min(len(set_a), len(set_b))
-        if overlap >= SEMANTIC_CATEGORY_TOKEN_OVERLAP:
+        shared = set_a & set_b
+        overlap = len(shared) / min(len(set_a), len(set_b))
+        only_a = set_a - shared
+        only_b = set_b - shared
+        generic_only = bool(shared) and shared <= SEMANTIC_GENERIC_TOKENS
+        subset_match = not only_a or not only_b
+        strong_shared_core = len(shared - SEMANTIC_GENERIC_TOKENS) >= 2
+        if (
+            overlap >= SEMANTIC_CATEGORY_TOKEN_OVERLAP
+            and not generic_only
+            and (subset_match or strong_shared_core)
+        ):
             signals["token_overlap"] = round(overlap, 2)
 
     short_compact, long_tokens = ("", ())
@@ -338,6 +404,164 @@ def _semantic_canonical_value(values: list[str], counts: pd.Series) -> str:
     return max(values, key=score)
 
 
+def _column_name_tokens(name: str) -> set[str]:
+    """Normalized alphanumeric tokens from a column name."""
+    return set(_semantic_tokens(name))
+
+
+def _expected_hard_bounds(col: str, s: pd.Series) -> dict | None:
+    """Infer strict business bounds from the column name and value scale."""
+    tokens = _column_name_tokens(col)
+    within_01 = float(((s >= 0) & (s <= 1)).mean()) if len(s) else 0.0
+    within_05 = float(((s >= 0) & (s <= 5)).mean()) if len(s) else 0.0
+    if any(hint in tokens for hint in ("percent", "percentage", "pct")):
+        return {"rule": "percentage", "lower_bound": 0.0, "upper_bound": 100.0}
+    if "age" in tokens and float(s.quantile(0.99)) <= 100:
+        return {"rule": "age", "lower_bound": 0.0, "upper_bound": 120.0}
+    if any(hint in tokens for hint in UNIT_INTERVAL_NAME_HINTS):
+        if float(s.quantile(0.99)) <= 1.05 and within_01 >= 0.9:
+            return {"rule": "rate", "lower_bound": 0.0, "upper_bound": 1.0}
+    if any(hint in tokens for hint in RATING_NAME_HINTS):
+        if float(s.quantile(0.99)) <= 5.25 and within_05 >= 0.9:
+            return {"rule": "rating", "lower_bound": 0.0, "upper_bound": 5.0}
+    if (tokens & NON_NEGATIVE_NAME_HINTS) and not (tokens & SIGNED_MEASURE_HINTS):
+        return {
+            "rule": "non_negative_measure",
+            "lower_bound": 0.0,
+            "upper_bound": None,
+        }
+    return None
+
+
+def _infer_hard_range_rule(col: str, s: pd.Series) -> dict | None:
+    """Hard-bound rule plus a recommended action when violations exist."""
+    if s.empty:
+        return None
+
+    expected = _expected_hard_bounds(col, s)
+    if expected is None:
+        return None
+
+    lower = expected["lower_bound"]
+    upper = expected["upper_bound"]
+    bad_mask = (
+        ((s < lower) if lower is not None else False)
+        | ((s > upper) if upper is not None else False)
+    )
+    bad = s[bad_mask]
+    bad_count = int(len(bad))
+    if not bad_count:
+        return None
+
+    share = bad_count / len(s)
+    if share > HARD_RANGE_MAX_SHARE:
+        return None
+
+    valid = s[~bad_mask]
+    median = round(float(valid.median()), 2) if not valid.empty else None
+
+    max_undershoot = float((lower - bad[bad < lower]).max()) if lower is not None and (bad < lower).any() else 0.0
+    max_overshoot = float((bad[bad > upper] - upper).max()) if upper is not None and (bad > upper).any() else 0.0
+    span = None if upper is None or lower is None else upper - lower
+    relative_overshoot = 0.0
+    if span and span > 0:
+        relative_overshoot = max(max_undershoot, max_overshoot) / span
+
+    preferred_action = "treat_as_missing"
+    reason = (
+        "These values are not plausible for this measure, so marking them as "
+        "missing is safer than pretending they are correct."
+    )
+    allowed_actions = ["drop_rows", "impute_invalid_with_median", "treat_as_missing", LEAVE_AS_IS]
+
+    if upper is not None and relative_overshoot <= HARD_RANGE_CLIP_MAX_RELATIVE_OVERSHOOT:
+        preferred_action = "clip_to_valid_range"
+        reason = (
+            "This column has a hard valid range and the violations are small, "
+            "so clipping them to the nearest valid bound is the safest default."
+        )
+    elif share <= RANGE_VIOLATION_DROP_ROWS_MAX_SHARE:
+        preferred_action = "drop_rows"
+        reason = (
+            "Only a tiny share of rows is affected, so dropping those rows is "
+            "cleaner than inventing replacement values."
+        )
+    elif median is not None:
+        preferred_action = "impute_invalid_with_median"
+        reason = (
+            f"The invalid share is too large to drop, so replacing the bad values "
+            f"with the median of valid rows ({median}) is the safer default."
+        )
+
+    if upper is not None:
+        allowed_actions = [
+            "clip_to_valid_range",
+            "drop_rows",
+            "impute_invalid_with_median",
+            "treat_as_missing",
+            LEAVE_AS_IS,
+        ]
+
+    return {
+        "rule": expected["rule"],
+        "lower_bound": lower,
+        "upper_bound": upper,
+        "violation_count": bad_count,
+        "affected_share": round(100 * share, 1),
+        "sample_values": [round(float(v), 2) for v in bad.head(3)],
+        "max_relative_overshoot": round(relative_overshoot, 3),
+        "median": median,
+        "allowed_actions": allowed_actions,
+        "preferred_action": preferred_action,
+        "reason": reason,
+    }
+
+
+def _infer_scale_rule(col: str, s: pd.Series) -> dict | None:
+    """Detect minority values that look like a 100x unit mismatch."""
+    tokens = _column_name_tokens(col)
+    is_rate = any(hint in tokens for hint in UNIT_INTERVAL_NAME_HINTS)
+    if is_rate:
+        scaled = s[(s > 1) & (s <= 100)]
+        majority = s[(s >= 0) & (s <= 1)]
+        if (
+            len(scaled)
+            and len(majority)
+            and len(scaled) / len(s) <= SCALE_INCONSISTENCY_MAX_SHARE
+            and float(majority.quantile(0.99)) <= 1
+        ):
+            return {
+                "rule": "scale_down_100",
+                "factor": 100.0,
+                "violation_count": int(len(scaled)),
+                "affected_share": round(100 * len(scaled) / len(s), 1),
+                "sample_values": [round(float(v), 2) for v in scaled.head(3)],
+                "reason": (
+                    "These values look like percentages in a 0-1 rate column, "
+                    "so dividing them by 100 is the most likely fix."
+                ),
+            }
+    return None
+
+
+def _range_violation_mask(series: pd.Series, detail: dict) -> pd.Series:
+    """Boolean mask for rows violating a range rule."""
+    rule = detail.get("rule")
+    if rule == "scale_up_100":
+        return (series > 0) & (series < 1)
+    if rule == "scale_down_100":
+        return (series > 1) & (series <= 100)
+
+    lower = detail.get("lower_bound")
+    upper = detail.get("upper_bound")
+    mask = pd.Series(False, index=series.index)
+    if lower is not None:
+        mask |= series < lower
+    if upper is not None:
+        mask |= series > upper
+    return mask
+
+
 def detect_sentinel_missing(df: pd.DataFrame) -> list[dict]:
     """Flag placeholder tokens ("N/A", "-", "unknown"...) hiding as real values.
 
@@ -350,6 +574,8 @@ def detect_sentinel_missing(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
     for col in df.select_dtypes(include=["object", "category"]).columns:
+        if _inferred_type(df, str(col)) == "number" or is_identifier_column(df[col]):
+            continue
         s = df[col].dropna()
         if s.empty:
             continue
@@ -412,6 +638,8 @@ def detect_typo_candidates(df: pd.DataFrame) -> list[dict]:
     sentinel_normalized = set(SENTINEL_TOKENS)
     candidates = []
     for col in df.select_dtypes(include=["object", "category"]).columns:
+        if _inferred_type(df, str(col)) not in {"category", "text"}:
+            continue
         s = df[col].dropna().astype(str)
         if s.empty:
             continue
@@ -503,6 +731,8 @@ def detect_formatting_variants(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
     for col in df.select_dtypes(include=["object", "category"]).columns:
+        if _inferred_type(df, str(col)) not in {"category", "text"}:
+            continue
         s = df[col].dropna().astype(str)
         if s.empty:
             continue
@@ -563,8 +793,11 @@ def detect_duplicate_rows(df: pd.DataFrame) -> list[dict]:
             "id": "duplicate_rows::*",
             "kind": "duplicate_rows",
             "column": None,
-            "description": f"{dup} duplicate row(s) found ({pct}%).",
-            "issue_note": f"{dup} duplicate row(s) found ({pct}%)",
+            "description": (
+                f"Found {dup} exact duplicate row(s). These rows are identical "
+                "to another row in the file."
+            ),
+            "issue_note": f"contains {dup} exact duplicate row(s)",
             "affected_count": dup,
             "affected_pct": pct,
             "detail": {},
@@ -663,6 +896,8 @@ def detect_semantic_category_merges(df: pd.DataFrame) -> list[dict]:
 
     candidates = []
     for col in df.select_dtypes(include=["object", "category"]).columns:
+        if _inferred_type(df, str(col)) not in {"category", "text"}:
+            continue
         s = df[col].dropna().astype(str).str.strip()
         s = s[(s != "") & (~s.str.lower().isin(SENTINEL_TOKENS))]
         if s.empty:
@@ -763,56 +998,91 @@ def detect_missing_numeric(df: pd.DataFrame) -> list[dict]:
         return []
 
     candidates = []
-    for col in df.select_dtypes(include=[np.number]).columns:
+    for col in df.columns:
+        numeric = _numeric_series_for_column(df[col])
+        if numeric is None:
+            continue
+
+        s, affected_mask = _numeric_quality(df[col])
+        affected = int(affected_mask.sum())
+        if not affected:
+            continue
+
         missing = int(df[col].isna().sum())
-        if not missing:
+        invalid = affected - missing
+        valid = s.dropna()
+        if valid.empty:
             continue
-        s = df[col].dropna()
-        if s.empty:
-            continue
-        pct = round(100 * missing / len(df), 1)
+
+        pct = round(100 * affected / len(df), 1)
         if is_identifier_column(df[col]):
-            # A missing identifier is a real data-integrity signal worth
-            # flagging, but filling it with a mean/median is meaningless — an
-            # invented ID is worse than a blank one. Offer only drop / leave.
+            if invalid and missing:
+                description = (
+                    f"Column '{col}' looks like an identifier and has {missing} blank "
+                    f"value(s) plus {invalid} invalid value(s) ({pct}%)."
+                )
+            elif invalid:
+                description = (
+                    f"Column '{col}' looks like an identifier and has {invalid} "
+                    f"non-numeric value(s) ({pct}%)."
+                )
+            else:
+                description = (
+                    f"Column '{col}' looks like an identifier and is missing "
+                    f"{missing} value(s) ({pct}%)."
+                )
             candidates.append(
                 {
                     "id": f"missing_numeric::{col}",
                     "kind": "missing_numeric",
                     "column": str(col),
-                    "description": (
-                        f"Column '{col}' looks like an identifier and is "
-                        f"missing {missing} value(s) ({pct}%)."
-                    ),
-                    "issue_note": f"missing {pct}% of its values",
-                    "affected_count": missing,
+                    "description": description,
+                    "issue_note": f"missing or invalid in {affected} value(s) ({pct}%)",
+                    "affected_count": affected,
                     "affected_pct": pct,
-                    "detail": {"missing_count": missing, "is_identifier": True},
+                    "detail": {
+                        "missing_count": missing,
+                        "invalid_count": invalid,
+                        "is_identifier": True,
+                    },
                     "allowed_actions": ["drop_rows", LEAVE_AS_IS],
                     "default_action": LEAVE_AS_IS,
                     "action": LEAVE_AS_IS,
                     "reason": (
-                        "This is an identifier, so a computed fill value would be "
-                        "invented data. Drop the affected rows or leave them as-is."
+                        "This is an identifier, so filling it would invent IDs. "
+                        "Drop the affected rows or leave them for manual repair."
                     ),
                 }
             )
             continue
-        mean_val = round(float(s.mean()), 2)
-        median_val = round(float(s.median()), 2)
+
+        mean_val = round(float(valid.mean()), 2)
+        median_val = round(float(valid.median()), 2)
+        if invalid and missing:
+            description = (
+                f"Column '{col}' has {missing} blank value(s) and {invalid} "
+                f"invalid numeric value(s) ({pct}% total)."
+            )
+        elif invalid:
+            description = (
+                f"Column '{col}' has {invalid} value(s) that should be numeric "
+                f"but are not ({pct}%)."
+            )
+        else:
+            description = f"Column '{col}' is missing {missing} value(s) ({pct}%)."
+
         candidates.append(
             {
                 "id": f"missing_numeric::{col}",
                 "kind": "missing_numeric",
                 "column": str(col),
-                "description": (
-                    f"Column '{col}' is missing {missing} value(s) ({pct}%)."
-                ),
-                "issue_note": f"missing {pct}% of its values",
-                "affected_count": missing,
+                "description": description,
+                "issue_note": f"missing or invalid in {affected} value(s) ({pct}%)",
+                "affected_count": affected,
                 "affected_pct": pct,
                 "detail": {
                     "missing_count": missing,
+                    "invalid_count": invalid,
                     "mean": mean_val,
                     "median": median_val,
                 },
@@ -828,6 +1098,62 @@ def detect_missing_numeric(df: pd.DataFrame) -> list[dict]:
     return candidates
 
 
+def detect_missing_values(df: pd.DataFrame) -> list[dict]:
+    """Flag missing values in non-numeric columns with simple safe actions."""
+    if len(df) < MIN_ROWS_FOR_CLEANING:
+        return []
+
+    candidates = []
+    for col in df.columns:
+        inferred = _inferred_type(df, str(col))
+        if inferred == "number":
+            continue
+
+        missing = int(df[col].isna().sum())
+        if not missing:
+            continue
+
+        s = df[col].dropna()
+        pct = round(100 * missing / len(df), 1)
+        mode = (
+            s.mode(dropna=True).iloc[0]
+            if not s.empty and inferred in {"category", "boolean"}
+            else None
+        )
+        actions = ["drop_rows", LEAVE_AS_IS]
+        default = LEAVE_AS_IS
+        reason = "Missing values are present; dropping those rows is the only deterministic fix."
+        if mode is not None:
+            actions = ["fill_mode", "drop_rows", LEAVE_AS_IS]
+            default = "fill_mode"
+            reason = (
+                f"The most common value ('{mode}') is a reasonable default for "
+                "filling a small number of missing categorical/boolean entries."
+            )
+
+        candidates.append(
+            {
+                "id": f"missing_value::{col}",
+                "kind": "missing_value",
+                "column": str(col),
+                "description": f"Column '{col}' is missing {missing} value(s) ({pct}%).",
+                "issue_note": f"missing {pct}% of its values",
+                "affected_count": missing,
+                "affected_pct": pct,
+                "detail": {
+                    "missing_count": missing,
+                    "mode": mode,
+                    "inferred_type": inferred,
+                },
+                "allowed_actions": actions,
+                "default_action": default,
+                "action": default,
+                "reason": reason,
+            }
+        )
+    return candidates
+
+
 def detect_outliers(df: pd.DataFrame) -> list[dict]:
     """Flag numeric columns with IQR outliers and precompute the fence bounds.
 
@@ -837,12 +1163,15 @@ def detect_outliers(df: pd.DataFrame) -> list[dict]:
         return []
 
     candidates = []
-    for col in df.select_dtypes(include=[np.number]).columns:
-        if is_identifier_column(df[col]):
+    for col in df.columns:
+        s = _numeric_series_for_column(df[col])
+        if s is None or is_identifier_column(df[col]):
             continue  # an "outlier" ID is meaningless — IDs aren't measured
-        s = df[col].dropna()
+        s = s.dropna()
         if len(s) < 10:
             continue
+        if _expected_hard_bounds(str(col), s) is not None:
+            continue  # hard business bounds are more meaningful than IQR here
         q1, q3 = s.quantile(0.25), s.quantile(0.75)
         iqr = q3 - q1
         if iqr == 0:
@@ -852,6 +1181,8 @@ def detect_outliers(df: pd.DataFrame) -> list[dict]:
         if not outlier_count:
             continue
         pct = round(100 * outlier_count / len(s), 1)
+        if outlier_count / len(s) > OUTLIER_MAX_SHARE:
+            continue
         candidates.append(
             {
                 "id": f"outlier::{col}",
@@ -980,11 +1311,91 @@ def detect_range_violations(df: pd.DataFrame) -> list[dict]:
         return []
 
     candidates = []
-    for col in df.select_dtypes(include=[np.number]).columns:
-        if is_identifier_column(df[col]):
+    for col in df.columns:
+        s = _numeric_series_for_column(df[col])
+        if s is None or is_identifier_column(df[col]):
             continue  # range rules (e.g. non-negative) don't apply to IDs
-        s = df[col].dropna()
+        s = s.dropna()
         if s.empty:
+            continue
+
+        scale_rule = _infer_scale_rule(str(col), s)
+        if scale_rule is not None:
+            candidates.append(
+                {
+                    "id": f"range_violation::{col}::{scale_rule['rule']}",
+                    "kind": "range_violation",
+                    "column": str(col),
+                    "description": (
+                        f"Column '{col}' appears to mix scales: "
+                        f"{scale_rule['violation_count']} value(s) look like they "
+                        f"use the wrong unit (e.g. {scale_rule['sample_values']})."
+                    ),
+                    "issue_note": (
+                        f"{scale_rule['violation_count']} value(s) appear to use the wrong scale"
+                    ),
+                    "affected_count": scale_rule["violation_count"],
+                    "affected_pct": scale_rule["affected_share"],
+                    "detail": {
+                        "rule": scale_rule["rule"],
+                        "factor": scale_rule["factor"],
+                        "violation_count": scale_rule["violation_count"],
+                        "sample_values": scale_rule["sample_values"],
+                    },
+                    "allowed_actions": ["scale_values", "treat_as_missing", LEAVE_AS_IS],
+                    "default_action": "scale_values",
+                    "action": "scale_values",
+                    "reason": scale_rule["reason"],
+                }
+            )
+
+        hard_rule = _infer_hard_range_rule(str(col), s)
+        if hard_rule is not None:
+            lower = hard_rule["lower_bound"]
+            upper = hard_rule["upper_bound"]
+            if upper is None:
+                description = (
+                    f"Column '{col}' should not be negative, but "
+                    f"{hard_rule['violation_count']} value(s) fall below 0 "
+                    f"(e.g. {hard_rule['sample_values']})."
+                )
+                issue_note = (
+                    f"{hard_rule['violation_count']} value(s) are below the valid minimum"
+                )
+            else:
+                description = (
+                    f"Column '{col}' should stay between {lower:g} and {upper:g}, "
+                    f"but {hard_rule['violation_count']} value(s) fall outside that "
+                    f"range (e.g. {hard_rule['sample_values']})."
+                )
+                issue_note = (
+                    f"{hard_rule['violation_count']} value(s) fall outside the valid range"
+                )
+
+            candidates.append(
+                {
+                    "id": f"range_violation::{col}::{hard_rule['rule']}",
+                    "kind": "range_violation",
+                    "column": str(col),
+                    "description": description,
+                    "issue_note": issue_note,
+                    "affected_count": hard_rule["violation_count"],
+                    "affected_pct": hard_rule["affected_share"],
+                    "detail": {
+                        "rule": hard_rule["rule"],
+                        "lower_bound": lower,
+                        "upper_bound": upper,
+                        "violation_count": hard_rule["violation_count"],
+                        "sample_values": hard_rule["sample_values"],
+                        "max_relative_overshoot": hard_rule["max_relative_overshoot"],
+                        "median": hard_rule["median"],
+                    },
+                    "allowed_actions": hard_rule["allowed_actions"],
+                    "default_action": hard_rule["preferred_action"],
+                    "action": hard_rule["preferred_action"],
+                    "reason": hard_rule["reason"],
+                }
+            )
             continue
 
         neg_count = int((s < 0).sum())
@@ -1009,6 +1420,8 @@ def detect_range_violations(df: pd.DataFrame) -> list[dict]:
                     "affected_pct": round(100 * neg_count / len(s), 1),
                     "detail": {
                         "rule": "non_negative",
+                        "lower_bound": 0.0,
+                        "upper_bound": None,
                         "violation_count": neg_count,
                         "sample_values": samples,
                     },
@@ -1049,6 +1462,8 @@ def detect_range_violations(df: pd.DataFrame) -> list[dict]:
                         "affected_pct": round(100 * bad_count / len(s), 1),
                         "detail": {
                             "rule": "percentage_bounds",
+                            "lower_bound": 0.0,
+                            "upper_bound": 100.0,
                             "violation_count": bad_count,
                             "sample_values": samples,
                         },
@@ -1081,6 +1496,7 @@ def detect_cleaning_candidates(df: pd.DataFrame) -> list[dict]:
         + detect_mixed_types(df)
         + detect_mixed_date_format(df)
         + detect_missing_numeric(df)
+        + detect_missing_values(df)
         + detect_outliers(df)
         + detect_range_violations(df)
     )
@@ -1110,7 +1526,10 @@ def evaluate_consistency_rules(df: pd.DataFrame, rules: list[dict]) -> list[dict
                 mask = sa.notna() & sb.notna()
                 violations = int((sa[mask] > sb[mask]).sum())
                 total = int(mask.sum())
-                desc = f"'{a}' is expected to be ≤ '{b}'"
+                desc = (
+                    f"In {violations} row(s), '{a}' is larger than '{b}', "
+                    "even though those two columns look like they should move in that order."
+                )
                 label = f"{a} vs {b}"
             elif rtype == "date_order":
                 a, b = rule["start_column"], rule["end_column"]
@@ -1121,7 +1540,10 @@ def evaluate_consistency_rules(df: pd.DataFrame, rules: list[dict]) -> list[dict
                 mask = sa.notna() & sb.notna()
                 violations = int((sa[mask] > sb[mask]).sum())
                 total = int(mask.sum())
-                desc = f"'{a}' is expected to be on/before '{b}'"
+                desc = (
+                    f"In {violations} row(s), '{a}' comes after '{b}', which "
+                    "looks backwards for those two date fields."
+                )
                 label = f"{a} vs {b}"
             elif rtype == "sum_equals":
                 parts, total_col = rule.get("part_columns", []), rule.get("total_column")
@@ -1140,7 +1562,10 @@ def evaluate_consistency_rules(df: pd.DataFrame, rules: list[dict]) -> list[dict
                 )
                 violations = int((abs(part_sum[mask] - total_s[mask]) > tol).sum())
                 total = int(mask.sum())
-                desc = f"{' + '.join(parts)} is expected to equal '{total_col}'"
+                desc = (
+                    f"In {violations} row(s), {' + '.join(parts)} does not add up "
+                    f"to '{total_col}'."
+                )
                 label = f"{' + '.join(parts)} vs {total_col}"
             elif rtype == "product_equals":
                 a, b, result_col = (
@@ -1159,7 +1584,10 @@ def evaluate_consistency_rules(df: pd.DataFrame, rules: list[dict]) -> list[dict
                 )
                 violations = int((abs(product[mask] - result_s[mask]) > tol).sum())
                 total = int(mask.sum())
-                desc = f"'{a}' × '{b}' is expected to equal '{result_col}'"
+                desc = (
+                    f"In {violations} row(s), '{a}' times '{b}' does not match "
+                    f"'{result_col}'."
+                )
                 label = f"{a} × {b} vs {result_col}"
             else:
                 continue
@@ -1178,7 +1606,7 @@ def evaluate_consistency_rules(df: pd.DataFrame, rules: list[dict]) -> list[dict
                 "id": f"logical_inconsistency::{rtype}::{label}",
                 "kind": "logical_inconsistency",
                 "column": label,
-                "description": f"{desc}, but {violations} row(s) break that ({pct}%).",
+                "description": f"{desc} This affects {pct}% of the comparable rows.",
                 "affected_count": violations,
                 "affected_pct": pct,
                 "detail": {"rule": rule},
@@ -1186,8 +1614,8 @@ def evaluate_consistency_rules(df: pd.DataFrame, rules: list[dict]) -> list[dict
                 "default_action": LEAVE_AS_IS,
                 "action": LEAVE_AS_IS,
                 "reason": (
-                    "Which column is wrong isn't clear from the data alone "
-                    "— flagged for manual review."
+                    "This looks unusual, but the data alone does not show which "
+                    "column should be changed, so it needs a manual check."
                 ),
             }
         )
@@ -1256,12 +1684,25 @@ def apply_cleaning_fixes(df: pd.DataFrame, candidates: list[dict]) -> pd.DataFra
         col = c["column"]
         if col not in out.columns:
             continue
+        parsed = _coerce_number_series(out[col])
+        _, mask = _numeric_quality(df[col])
+        mask = mask.reindex(out.index).fillna(False)
         if c["action"] == "fill_mean":
-            out[col] = out[col].fillna(c["detail"]["mean"])
+            out[col] = parsed.where(~mask, c["detail"]["mean"])
         elif c["action"] == "fill_median":
-            out[col] = out[col].fillna(c["detail"]["median"])
+            out[col] = parsed.where(~mask, c["detail"]["median"])
         elif c["action"] == "drop_rows":
-            out = out[out[col].notna()]
+            out = out[~mask]
+
+    for c in by_kind.get("missing_value", []):
+        col = c["column"]
+        if col not in out.columns:
+            continue
+        mask = df[col].isna().reindex(out.index).fillna(False)
+        if c["action"] == "fill_mode":
+            out.loc[mask, col] = c["detail"]["mode"]
+        elif c["action"] == "drop_rows":
+            out = out[~mask]
 
     # outlier and range_violation masks are computed against the original
     # `df`, not the currently-mutated `out` — otherwise, when both fire on
@@ -1273,25 +1714,47 @@ def apply_cleaning_fixes(df: pd.DataFrame, candidates: list[dict]) -> pd.DataFra
         if col not in out.columns:
             continue
         lower, upper = c["detail"]["lower_bound"], c["detail"]["upper_bound"]
-        mask = ((df[col] < lower) | (df[col] > upper)).reindex(out.index).fillna(False)
+        base = _coerce_number_series(df[col])
+        current = _coerce_number_series(out[col])
+        mask = ((base < lower) | (base > upper)).reindex(out.index).fillna(False)
         if c["action"] == "cap_to_bounds":
             # Assign the whole column (not just out.loc[mask, col]) so pandas
             # can upcast an int64 column to float when the bounds aren't
             # whole numbers — a masked subset assignment raises instead.
-            out[col] = out[col].where(~mask, out[col].clip(lower=lower, upper=upper))
+            out[col] = current.where(~mask, current.clip(lower=lower, upper=upper))
         elif c["action"] == "drop_rows":
             out = out[~mask]
 
     for c in by_kind.get("range_violation", []):
         col = c["column"]
-        if c["action"] != "treat_as_missing" or col not in out.columns:
+        if col not in out.columns:
             continue
-        rule = c["detail"]["rule"]
-        if rule == "non_negative":
-            mask = df[col] < 0
-        elif rule == "percentage_bounds":
-            mask = (df[col] < 0) | (df[col] > 100)
-        else:
+        base = _coerce_number_series(df[col])
+        current = _coerce_number_series(out[col])
+        mask = _range_violation_mask(base, c["detail"]).reindex(out.index).fillna(False)
+        if c["action"] == "clip_to_valid_range":
+            lower = c["detail"].get("lower_bound")
+            upper = c["detail"].get("upper_bound")
+            out[col] = current.where(~mask, current.clip(lower=lower, upper=upper))
+            continue
+        if c["action"] == "scale_values":
+            factor = c["detail"].get("factor", 1.0)
+            rule = c["detail"].get("rule")
+            if rule == "scale_up_100":
+                current.loc[mask] = current.loc[mask] * factor
+            elif rule == "scale_down_100":
+                current.loc[mask] = current.loc[mask] / factor
+            out[col] = current
+            continue
+        if c["action"] == "impute_invalid_with_median":
+            median = c["detail"].get("median")
+            if median is not None:
+                out.loc[mask, col] = median
+            continue
+        if c["action"] == "drop_rows":
+            out = out[~mask]
+            continue
+        if c["action"] != "treat_as_missing":
             continue
         mask = mask.reindex(out.index).fillna(False)
         out.loc[mask, col] = np.nan
@@ -1374,11 +1837,53 @@ def compute_summary_stats(df: pd.DataFrame, types: dict[str, str]) -> dict:
     """Everything a summary needs, computed deterministically."""
     stats: dict = {"row_count": int(len(df)), "column_count": int(len(df.columns))}
 
+    priority_hints = {
+        "return": 24,
+        "discount": 20,
+        "rating": 18,
+        "rate": 18,
+        "price": 16,
+        "purchase": 16,
+        "delay": 14,
+        "shipping": 14,
+        "coupon": 12,
+        "category": 12,
+        "device": 8,
+        "age": -10,
+    }
+
+    def summary_priority(name: str) -> int:
+        tokens = set(re.findall(r"[a-z0-9]+", str(name).lower()))
+        return sum(
+            weight for token, weight in priority_hints.items() if token in tokens
+        )
+
+    def is_binary_indicator(series: pd.Series) -> bool:
+        if pd.api.types.is_bool_dtype(series):
+            return True
+        numeric = pd.to_numeric(series, errors="coerce").dropna()
+        if numeric.empty:
+            return False
+        unique = set(numeric.unique().tolist())
+        return unique <= {0.0, 1.0}
+
+    outcome_name_hints = {
+        "return", "returned", "churn", "converted", "conversion", "default",
+        "fraud", "cancel", "cancelled", "won", "lost", "retained", "outcome",
+        "target", "label",
+    }
+
+    def looks_like_outcome_column(name: str) -> bool:
+        tokens = set(re.findall(r"[a-z0-9]+", str(name).lower()))
+        return any(token in outcome_name_hints for token in tokens)
+
     numeric_cols = [c for c, t in types.items() if t == "number" and c in df.columns]
     numeric_cols = [c for c in numeric_cols
                     if c not in identifier_columns(df, numeric_cols)]
+    numeric_cols = sorted(numeric_cols, key=summary_priority, reverse=True)
     date_cols = [c for c, t in types.items() if t == "date" and c in df.columns]
     cat_cols = [c for c, t in types.items() if t == "category" and c in df.columns]
+    cat_cols = sorted(cat_cols, key=summary_priority, reverse=True)
 
     stats["numeric"] = {}
     for col in numeric_cols[:5]:
@@ -1474,4 +1979,178 @@ def compute_summary_stats(df: pd.DataFrame, types: dict[str, str]) -> dict:
             }
             for col, count in sorted_missing
         }
+
+    target_col = None
+    outcome_candidates = [
+        c for c in df.columns
+        if is_binary_indicator(df[c]) and looks_like_outcome_column(str(c))
+    ]
+    if outcome_candidates:
+        target_col = sorted(outcome_candidates, key=summary_priority, reverse=True)[0]
+
+    if target_col is not None:
+        target_series = pd.to_numeric(df[target_col], errors="coerce")
+        valid_target = target_series.dropna()
+        if not valid_target.empty:
+            overall_rate = round(100 * float(valid_target.mean()), 1)
+            positive_count_total = int(valid_target.sum())
+            stats["target_analysis"] = {
+                "target_column": str(target_col),
+                "positive_rate_pct": overall_rate,
+                "positive_count_total": positive_count_total,
+                "segment_signals": [],
+                "volume_signals": [],
+                "numeric_signals": [],
+            }
+
+            group_candidates = []
+            volume_candidates = []
+            grouping_cols = [
+                c for c, t in types.items()
+                if c in df.columns and c != target_col and t in {"category", "boolean"}
+            ]
+            grouping_cols += [
+                c for c in df.columns
+                if c != target_col
+                and c not in grouping_cols
+                and is_binary_indicator(df[c])
+            ]
+            grouping_cols = sorted(
+                dict.fromkeys(grouping_cols),
+                key=summary_priority,
+                reverse=True,
+            )
+            min_group_rows = max(25, int(len(df) * 0.01))
+            for col in grouping_cols[:8]:
+                working = pd.DataFrame({
+                    "group": df[col],
+                    "target": target_series,
+                }).dropna()
+                if working.empty:
+                    continue
+                grouped = (
+                    working.groupby("group")["target"]
+                    .agg(["mean", "count"])
+                    .sort_values(["mean", "count"], ascending=[False, False])
+                )
+                grouped = grouped[grouped["count"] >= min_group_rows]
+                if grouped.empty:
+                    continue
+                best_group = grouped.iloc[0]
+                best_name = str(grouped.index[0])
+                rate_pct = round(100 * float(best_group["mean"]), 1)
+                lift = round(rate_pct - overall_rate, 1)
+                if lift <= 0:
+                    best_positive_count = 0
+                else:
+                    share_pct = round(100 * float(best_group["count"]) / len(df), 1)
+                    group_candidates.append(
+                        {
+                            "column": str(col),
+                            "group": best_name,
+                            "target_rate_pct": rate_pct,
+                            "return_rate_pct": rate_pct,
+                            "lift_pct_points": lift,
+                            "group_share_pct": share_pct,
+                            "rows": int(best_group["count"]),
+                        }
+                    )
+
+                grouped_full = (
+                    working.groupby("group")["target"]
+                    .agg(["sum", "count", "mean"])
+                    .sort_values(["sum", "mean", "count"], ascending=[False, False, False])
+                )
+                grouped_full = grouped_full[grouped_full["count"] >= min_group_rows]
+                if grouped_full.empty:
+                    continue
+                top_volume = grouped_full.iloc[0]
+                top_volume_name = str(grouped_full.index[0])
+                best_positive_count = int(top_volume["sum"])
+                if best_positive_count <= 0:
+                    continue
+                volume_candidates.append(
+                    {
+                        "column": str(col),
+                        "group": top_volume_name,
+                        "positive_count": best_positive_count,
+                        "target_rate_pct": round(100 * float(top_volume["mean"]), 1),
+                        "group_share_pct": round(
+                            100 * float(top_volume["count"]) / len(df), 1
+                        ),
+                        "positive_share_pct": round(
+                            100 * best_positive_count / max(positive_count_total, 1), 1
+                        ),
+                        "rows": int(top_volume["count"]),
+                    }
+                )
+            stats["target_analysis"]["segment_signals"] = sorted(
+                group_candidates,
+                key=lambda item: (
+                    summary_priority(item["column"]),
+                    item["lift_pct_points"],
+                    item["group_share_pct"],
+                ),
+                reverse=True,
+            )[:4]
+            stats["target_analysis"]["volume_signals"] = sorted(
+                volume_candidates,
+                key=lambda item: (
+                    summary_priority(item["column"]),
+                    item["positive_count"],
+                    item["positive_share_pct"],
+                ),
+                reverse=True,
+            )[:4]
+
+            numeric_signals = []
+            for col in numeric_cols[:6]:
+                if col == target_col:
+                    continue
+                working = pd.DataFrame({
+                    "value": pd.to_numeric(df[col], errors="coerce"),
+                    "target": target_series,
+                }).dropna()
+                if len(working) < 100 or working["value"].nunique() < 8:
+                    continue
+                try:
+                    bands = pd.qcut(
+                        working["value"],
+                        q=4,
+                        labels=["lowest", "lower-middle", "upper-middle", "highest"],
+                        duplicates="drop",
+                    )
+                except ValueError:
+                    continue
+                grouped = (
+                    working.assign(band=bands)
+                    .groupby("band", observed=False)["target"]
+                    .agg(["mean", "count"])
+                )
+                grouped = grouped[grouped["count"] >= min_group_rows]
+                if grouped.empty:
+                    continue
+                best_band = grouped["mean"].idxmax()
+                best = grouped.loc[best_band]
+                rate_pct = round(100 * float(best["mean"]), 1)
+                lift = round(rate_pct - overall_rate, 1)
+                if lift <= 0:
+                    continue
+                numeric_signals.append(
+                    {
+                        "column": str(col),
+                        "band": str(best_band),
+                        "target_rate_pct": rate_pct,
+                        "return_rate_pct": rate_pct,
+                        "lift_pct_points": lift,
+                    }
+                )
+            stats["target_analysis"]["numeric_signals"] = sorted(
+                numeric_signals,
+                key=lambda item: (
+                    summary_priority(item["column"]),
+                    item["lift_pct_points"],
+                ),
+                reverse=True,
+            )[:3]
     return stats

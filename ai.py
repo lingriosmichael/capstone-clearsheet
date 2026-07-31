@@ -15,12 +15,19 @@ import json
 import re
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import date
 
 from config import (
+    AI_ASSISTANT_FAILURE_COOLDOWN_SECONDS,
+    AI_ASSISTANT_MAX_RETRIES,
+    AI_ASSISTANT_TIMEOUT_SECONDS,
+    AI_FAILURE_COOLDOWN_SECONDS,
     AI_MAX_RETRIES,
     AI_MODELS,
+    AI_STRUCTURED_MAX_RETRIES,
+    AI_STRUCTURED_TIMEOUT_SECONDS,
     AI_TIMEOUT_SECONDS,
     DEFAULT_CHART_COUNT,
     FINAL_TYPES,
@@ -68,6 +75,8 @@ class AISettings:
 _LAST_QUOTA: dict[str, dict] = {}  # provider -> snapshot from its most recent response
 _PENDING_TOKENS = 0                # tokens billed since the last drain (see app.py)
 _TOKENS_LOCK = threading.Lock()
+_STRUCTURED_AI_COOLDOWN_UNTIL = 0.0
+_LAST_STRUCTURED_AI_FAILURE = "The assistant didn't get a usable structured reply."
 
 
 def last_quota(provider: str) -> dict | None:
@@ -86,6 +95,30 @@ def drain_pending_tokens() -> int:
     return n
 
 
+def _structured_ai_available() -> bool:
+    return time.monotonic() >= _STRUCTURED_AI_COOLDOWN_UNTIL
+
+
+def structured_ai_failure_message() -> str:
+    remaining = max(0.0, _STRUCTURED_AI_COOLDOWN_UNTIL - time.monotonic())
+    if remaining >= 1:
+        return (
+            f"{_LAST_STRUCTURED_AI_FAILURE} Please try again in about "
+            f"{int(round(remaining))} seconds."
+        )
+    return _LAST_STRUCTURED_AI_FAILURE
+
+
+def _mark_structured_ai_failed(
+    reason: str,
+    cooldown_seconds: float = AI_FAILURE_COOLDOWN_SECONDS,
+) -> None:
+    global _STRUCTURED_AI_COOLDOWN_UNTIL
+    global _LAST_STRUCTURED_AI_FAILURE
+    _LAST_STRUCTURED_AI_FAILURE = reason
+    _STRUCTURED_AI_COOLDOWN_UNTIL = time.monotonic() + max(cooldown_seconds, 0)
+
+
 def _capture_quota(provider: str, result: ChatResult) -> None:
     """Read token usage + rate-limit snapshot off a ChatResult. Never raises:
     telemetry must not break an otherwise-working AI call."""
@@ -101,8 +134,13 @@ def _capture_quota(provider: str, result: ChatResult) -> None:
               file=sys.stderr)
 
 
-def _chat(settings: AISettings, system: str, user: str,
-          json_mode: bool = False) -> str | None:
+def _chat(
+    settings: AISettings,
+    system: str,
+    user: str,
+    json_mode: bool = False,
+    timeout_seconds: float = AI_TIMEOUT_SECONDS,
+) -> str | None:
     """One chat completion; returns raw text or None on any failure.
 
     json_mode uses the provider's native JSON output mode (guaranteed
@@ -111,7 +149,7 @@ def _chat(settings: AISettings, system: str, user: str,
     """
     try:
         provider = build_provider(settings.provider, settings.api_key,
-                                   AI_TIMEOUT_SECONDS)
+                                   timeout_seconds)
         model = AI_MODELS[settings.provider]
         messages = [
             {"role": "system", "content": system},
@@ -152,18 +190,54 @@ def _extract_json(raw: str) -> dict | list | None:
     return None
 
 
-def _chat_json(settings: AISettings, system: str, user: str) -> dict | list | None:
+def _chat_json(
+    settings: AISettings,
+    system: str,
+    user: str,
+    *,
+    timeout_seconds: float = AI_STRUCTURED_TIMEOUT_SECONDS,
+    retries: int = AI_STRUCTURED_MAX_RETRIES,
+    cooldown_seconds: float = AI_FAILURE_COOLDOWN_SECONDS,
+    unavailable_reason: str | None = None,
+) -> dict | list | None:
     """Chat expecting strict JSON. JSON mode + tolerant parsing, retries
     once, else None."""
-    for _ in range(1 + AI_MAX_RETRIES):
-        raw = _chat(settings, system, user, json_mode=True)
+    if not _structured_ai_available():
+        if unavailable_reason:
+            _mark_structured_ai_failed(unavailable_reason, cooldown_seconds=0)
+        return None
+
+    for _ in range(1 + retries):
+        raw = _chat(
+            settings,
+            system,
+            user,
+            json_mode=True,
+            timeout_seconds=timeout_seconds,
+        )
         if raw is None:
             continue
+        if not raw.strip():
+            print("[AI DEBUG] empty JSON reply", file=sys.stderr)
+            _mark_structured_ai_failed(
+                "The assistant got an empty structured reply from the AI.",
+                cooldown_seconds=cooldown_seconds,
+            )
+            return None
         result = _extract_json(raw)
         if result is not None:
             return result
         print(f"[AI DEBUG] unparseable JSON reply (first 300 chars): "
               f"{raw[:300]!r}", file=sys.stderr)
+        _mark_structured_ai_failed(
+            "The assistant got a malformed structured reply from the AI.",
+            cooldown_seconds=cooldown_seconds,
+        )
+        return None
+    _mark_structured_ai_failed(
+        "The assistant timed out before the AI returned a usable structured reply.",
+        cooldown_seconds=cooldown_seconds,
+    )
     return None
 
 
@@ -230,18 +304,48 @@ _RANK_SYSTEM = (
     "You are given candidate chart specs. Respond ONLY with valid JSON, no "
     "prose, no fences. Schema: {\"selected\": [{\"id\": string (must exactly "
     "match a candidate id), \"title\": string (short, business-friendly chart "
-    "title)}]}. Pick the "
-    f"{DEFAULT_CHART_COUNT} most decision-relevant charts, best first."
+    "title), \"subtitle\": string (1 short line explaining why this chart is "
+    "in the story), \"story_role\": string (one of "
+    + json.dumps(["overview", "landscape", "business_driver", "decision"])
+    + ")}]}. Pick the "
+    f"{DEFAULT_CHART_COUNT} most decision-relevant charts, best first, as a "
+    "coherent story sequence. The story should usually move through these "
+    "roles in order: 3 overview charts, 2 landscape charts, 2 "
+    "business_driver charts, and 2 decision charts. Start "
+    "with broad, orienting charts that help a user understand the shape of "
+    "the data before narrowing into the business question. Only after those "
+    "general views should the sequence move into the strongest business-"
+    "specific signals and what the business should watch next. Prefer charts "
+    "that directly help answer the user's business question or focus when "
+    "that context is provided, but do not make the first chart too narrow or "
+    "too tactical if a broader overview is available. Prefer some variety in "
+    "chart types when the data supports it; avoid returning four very similar "
+    "bar charts unless there is genuinely no better alternative. Prefer "
+    "simple comparisons across groups or over time. Avoid generic charts that "
+    "are hard for a non-technical audience to act on, especially scatter "
+    "plots and raw numeric distributions, unless they are clearly the best "
+    "option. Avoid redundant charts that repeat the same point with the same "
+    "columns. If a candidate includes a heuristic_score, treat higher scores "
+    "as the stronger default."
 )
 
 
 def rank_charts(
-    settings: AISettings, candidates: list[dict], types: dict[str, str]
+    settings: AISettings,
+    candidates: list[dict],
+    types: dict[str, str],
+    context: dict | None = None,
+    stats: dict | None = None,
 ) -> list[dict] | None:
     """Return [{'id', 'title'}] for the AI's picks, or None for fallback."""
     if not settings.available or not candidates:
         return None
-    payload = {"column_types": types, "candidates": candidates}
+    payload = {
+        "column_types": types,
+        "dataset_context": context or None,
+        "summary_stats": stats or None,
+        "candidates": candidates,
+    }
     result = _chat_json(settings, _RANK_SYSTEM, json.dumps(payload))
     if not isinstance(result, dict):
         return None
@@ -251,7 +355,12 @@ def rank_charts(
     for item in result.get("selected", []):
         if isinstance(item, dict) and item.get("id") in valid_ids:
             picks.append(
-                {"id": item["id"], "title": str(item.get("title") or "")[:80]}
+                {
+                    "id": item["id"],
+                    "title": str(item.get("title") or "")[:80],
+                    "subtitle": str(item.get("subtitle") or "")[:140],
+                    "story_role": str(item.get("story_role") or "")[:40],
+                }
             )
     return picks[:DEFAULT_CHART_COUNT] or None
 
@@ -265,19 +374,94 @@ _SUMMARY_SYSTEM = (
     "user's data, plus optional business context supplied by the user. The "
     "context may include what the dataset is about, what business question the "
     "summary should help answer, what to focus on, and extra narrative notes. "
-    "Write 110-160 words of plain-language narrative prose. Lead with the "
-    "single most important takeaway, then explain the most relevant pattern or "
-    "imbalance, then close with why that matters in business terms. Use the "
-    "context to choose emphasis and language, but never as factual evidence. "
-    "Use ONLY the computed facts provided for claims, numbers, and "
-    "comparisons. Prefer a few high-signal numbers over a long metric list. "
-    "Avoid technical phrasing such as 'dataset', 'records', 'variables', "
-    "'mean', 'median', 'standard deviation', or methodology commentary unless "
-    "there is no clearer plain-English alternative. Never say 'this dataset "
-    "appears to represent'. Never invent causes, motives, or unsupported "
-    "recommendations. No headings, no bullet points, no markdown; just clear, "
-    "natural storytelling prose."
+    "Write 180-260 words of plain-language narrative prose. If a business "
+    "question is provided, explicitly connect the summary back to that "
+    "question in natural language in both the opening and the closing. Do not "
+    "quote the question verbatim; answer it in your own words. If the question "
+    "contains multiple parts, address them in order: what is happening, what "
+    "seems to be driving it, and where the business should focus first. Lead "
+    "with the single most important takeaway, then explain the strongest "
+    "supporting patterns, then close with what that means for the business. "
+    "Use the context to choose emphasis and language, but never as factual "
+    "evidence. Use ONLY the computed facts provided for claims, numbers, and "
+    "comparisons. Prefer a handful of high-signal findings over a long metric "
+    "list. Keep numbers sparse: include only the few figures needed to make "
+    "the point clear, usually no more than 3 numeric facts in the whole "
+    "summary. Prefer rounded, business-friendly language such as 'about 43%' "
+    "or 'roughly three in five purchases' when helpful, and avoid stacking "
+    "several numbers in one sentence. Avoid technical phrasing "
+    "such as 'dataset', 'records', 'variables', 'mean', 'median', 'minimum', "
+    "'maximum', 'standard deviation', 'IQR', 'skew', or methodology "
+    "commentary. If target-focused insights are provided, prioritize them "
+    "over general distributions. When both rate-based and volume-based target "
+    "signals are provided, distinguish them clearly: the highest rate is not "
+    "always the largest operational burden. Do not quote raw diagnostic stat "
+    "lists. Never say 'this dataset appears to represent'. Never invent "
+    "causes, motives, or unsupported recommendations. No headings, no bullet "
+    "points, no markdown; just clear, natural storytelling prose."
 )
+
+_SUMMARY_REWRITE_SYSTEM = (
+    "You rewrite business summaries for a non-technical audience. You will "
+    "receive a draft summary plus the original business context. Rewrite it so "
+    "it reads like a polished short report, not a template. Keep the same "
+    "facts and do not add new ones. If a business question is provided, refer "
+    "back to it naturally in the opening and closing without quoting it "
+    "verbatim. Expand overly short drafts so they feel complete and answer the "
+    "question properly. Make it less analytical and more business-friendly. "
+    "Use fewer numbers, keep only the most decision-relevant figures, and "
+    "prefer rounded language over exact values or metric lists. Avoid "
+    "technical terms such as mean, median, minimum, maximum, standard "
+    "deviation, IQR, skew, and methodology language. No headings, no bullet "
+    "points, no markdown; just natural prose."
+)
+
+_TECHNICAL_SUMMARY_PATTERNS = (
+    re.compile(r"\bmean\b", re.IGNORECASE),
+    re.compile(r"\bmedian\b", re.IGNORECASE),
+    re.compile(r"\bminimum\b", re.IGNORECASE),
+    re.compile(r"\bmaximum\b", re.IGNORECASE),
+    re.compile(r"\bstandard deviation\b", re.IGNORECASE),
+    re.compile(r"\biqr\b", re.IGNORECASE),
+    re.compile(r"\bskew(?:ed)?\b", re.IGNORECASE),
+    re.compile(r"\bquartile\b", re.IGNORECASE),
+    re.compile(r"\bmax of\b", re.IGNORECASE),
+    re.compile(r"\bmin of\b", re.IGNORECASE),
+    re.compile(r"\bpercentage points?\b", re.IGNORECASE),
+    re.compile(r"\blift\b", re.IGNORECASE),
+    re.compile(r"\bspread\b", re.IGNORECASE),
+    re.compile(r"\bdistribution\b", re.IGNORECASE),
+    re.compile(r"\brate-based\b", re.IGNORECASE),
+    re.compile(r"\bvolume-based\b", re.IGNORECASE),
+)
+
+_SUMMARY_NUMBER_RE = re.compile(r"\b\d[\d,]*(?:\.\d+)?%?\b")
+_MULTI_NUMBER_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _summary_is_too_technical(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _TECHNICAL_SUMMARY_PATTERNS)
+
+
+def _summary_is_too_numeric(text: str) -> bool:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    numbers = _SUMMARY_NUMBER_RE.findall(cleaned)
+    if len(numbers) >= 7:
+        return True
+    numeric_sentences = 0
+    for sentence in _MULTI_NUMBER_SENTENCE_RE.split(cleaned):
+        if len(_SUMMARY_NUMBER_RE.findall(sentence)) >= 2:
+            numeric_sentences += 1
+    return numeric_sentences >= 2
+
+
+def _summary_is_too_short(text: str, context: dict | None = None) -> bool:
+    words = len((text or "").split())
+    if context and context.get("business_question"):
+        return words < 150
+    return words < 120
 
 
 def business_summary(
@@ -290,7 +474,29 @@ def business_summary(
         "dataset_context": context or None,
     }
     text = _chat(settings, _SUMMARY_SYSTEM, json.dumps(payload))
-    return text.strip() if text else None
+    if not text:
+        return None
+    cleaned = text.strip()
+    if (
+        _summary_is_too_technical(cleaned)
+        or _summary_is_too_numeric(cleaned)
+        or _summary_is_too_short(cleaned, context)
+    ):
+        rewrite_payload = {
+            "draft_summary": cleaned,
+            "dataset_context": context or None,
+        }
+        revised = _chat(settings, _SUMMARY_REWRITE_SYSTEM, json.dumps(rewrite_payload))
+        if not revised:
+            return None
+        cleaned = revised.strip()
+        if (
+            _summary_is_too_technical(cleaned)
+            or _summary_is_too_numeric(cleaned)
+            or _summary_is_too_short(cleaned, context)
+        ):
+            return None
+    return cleaned
 
 
 # --------------------------------------------------------------------------- #
@@ -307,8 +513,18 @@ _CLEANING_SYSTEM = (
     "textually similar but plausibly distinct real-world categories should "
     "NOT be merged; semantic aliases like 'US' / 'USA' / 'United States' "
     "should be merged only when they clearly refer to the same business "
-    "concept; a statistical outlier that looks like a plausible real value is "
-    "often best left as-is rather than capped or dropped. Respond "
+    "concept; values that share only a generic token such as 'card' or "
+    "'payment' are usually sibling categories, not aliases; a statistical "
+    "outlier that looks like a plausible real value is often best left as-is "
+    "rather than capped or dropped; and for hard-bounded metrics such as "
+    "percentages, rates, or ratings, slight violations are often better "
+    "clipped to the valid range than nulled out; when only a tiny share of "
+    "rows is affected, dropping those rows can be cleaner than imputing; and "
+    "when too many rows are affected to drop, replacing just the invalid "
+    "cells with the median can be better than leaving new missing values. "
+    "If a small minority of values clearly appears to use the wrong scale "
+    "(for example 0.42 in a percentage column or 37 in a 0-1 rate column), "
+    "prefer the provided scale-conversion action. Respond "
     "ONLY with valid JSON, no prose, no markdown fences. Schema: {\"fixes\": "
     "[{\"id\": string (must exactly match a provided candidate id), "
     "\"action\": string (must be one of that candidate's allowed_actions), "
@@ -386,6 +602,55 @@ _CONSISTENCY_SYSTEM = (
     "checkable."
 )
 
+_CONSISTENCY_STOPWORDS = frozenset({
+    "amount", "avg", "average", "count", "days", "id", "max", "mean", "median",
+    "min", "minutes", "num", "rate", "ratio", "share", "sum", "total", "value",
+})
+_CONSISTENCY_COMPATIBLE_PAIRS = {
+    frozenset(("clicks", "impressions")),
+    frozenset(("returns", "purchases")),
+    frozenset(("returned", "purchased")),
+    frozenset(("discount", "price")),
+}
+_CONSISTENCY_UNIT_TOKENS = {
+    "days", "hours", "minutes", "seconds", "weeks", "months", "years",
+}
+
+
+def _consistency_tokens(name: str) -> set[str]:
+    return {
+        token for token in re.findall(r"[a-z0-9]+", str(name).lower())
+        if token and token not in _CONSISTENCY_STOPWORDS
+    }
+
+
+def _less_than_rule_is_plausible(column_a: str, column_b: str) -> bool:
+    tokens_a = _consistency_tokens(column_a)
+    tokens_b = _consistency_tokens(column_b)
+    if not tokens_a or not tokens_b:
+        return False
+
+    units_a = tokens_a & _CONSISTENCY_UNIT_TOKENS
+    units_b = tokens_b & _CONSISTENCY_UNIT_TOKENS
+    if units_a and units_b and units_a != units_b:
+        return False
+
+    shared = (tokens_a & tokens_b) - _CONSISTENCY_UNIT_TOKENS
+    if shared:
+        return True
+
+    if frozenset(tokens_a | tokens_b) in _CONSISTENCY_COMPATIBLE_PAIRS:
+        return True
+
+    return False
+
+
+def _sum_rule_is_plausible(parts: list[str], total_column: str) -> bool:
+    total_tokens = _consistency_tokens(total_column)
+    if not total_tokens:
+        return False
+    return any(_consistency_tokens(part) & total_tokens for part in parts)
+
 
 def propose_consistency_rules(settings: AISettings, profile: dict) -> list[dict] | None:
     """LLM-proposed cross-column rules, validated against real column names.
@@ -423,10 +688,17 @@ def propose_consistency_rules(settings: AISettings, profile: dict) -> list[dict]
                 or not parts
                 or any(p not in valid_names for p in parts)
                 or item.get("total_column") not in valid_names
+                or not _sum_rule_is_plausible(parts, item.get("total_column"))
             ):
                 continue
         elif rtype == "less_than_or_equal":
-            if item.get("column_a") not in valid_names or item.get("column_b") not in valid_names:
+            if (
+                item.get("column_a") not in valid_names
+                or item.get("column_b") not in valid_names
+                or not _less_than_rule_is_plausible(
+                    item.get("column_a"), item.get("column_b")
+                )
+            ):
                 continue
         elif rtype == "date_order":
             if item.get("start_column") not in valid_names or item.get("end_column") not in valid_names:
@@ -444,72 +716,307 @@ def propose_consistency_rules(settings: AISettings, profile: dict) -> list[dict]
 
 def fallback_summary(stats: dict, context: dict | None = None) -> str:
     """Deterministic summary from the same stats — used when AI is unavailable."""
-    parts = []
-    if context:
-        if context.get("dataset_about"):
-            parts.append(f"For {context['dataset_about']}, the clearest story starts with the overall shape of the data.")
-        if context.get("focus"):
-            parts.append(f"The focus here is on {context['focus']}.")
-        if context.get("business_question"):
-            parts.append(
-                f"This summary is framed to help answer: {context['business_question']}"
-            )
-    else:
-        parts.append("The clearest story starts with the overall shape of the data.")
+    context = context or {}
+    context_text = " ".join(
+        str(context.get(key) or "")
+        for key in ("dataset_about", "business_question", "focus", "additional_notes")
+    ).lower()
+    context_tokens = set(re.findall(r"[a-z0-9]+", context_text))
+    context_tokens -= {
+        "the", "and", "for", "with", "from", "that", "this", "what", "which",
+        "should", "help", "answer", "about", "into", "your", "their", "most",
+        "strongest", "linked", "risk", "business",
+    }
 
-    parts.append(
-        f"The analysis covers {stats['row_count']:,} rows across "
-        f"{stats['column_count']} fields."
+    def relevance(name: str) -> int:
+        return len(set(re.findall(r"[a-z0-9]+", str(name).lower())) & context_tokens)
+
+    def share_text(pct: float) -> str:
+        if pct >= 74:
+            return f"about three quarters ({pct:.0f}%)"
+        if pct >= 58:
+            return f"about three in five ({pct:.0f}%)"
+        if pct >= 48:
+            return f"about half ({pct:.0f}%)"
+        if pct >= 24:
+            return f"about one in three ({pct:.0f}%)"
+        return f"about {pct:.0f}%"
+
+    def outcome_label(target_column: str | None) -> str:
+        if not target_column:
+            return "the outcome"
+        label = str(target_column).replace("_", " ").lower()
+        if "return" in label:
+            return "returns"
+        if "convert" in label:
+            return "conversions"
+        if "churn" in label:
+            return "churn"
+        if "fraud" in label:
+            return "fraud cases"
+        if "cancel" in label:
+            return "cancellations"
+        if "default" in label:
+            return "defaults"
+        return label
+
+    def outcome_rate_label(target_column: str | None) -> str:
+        if not target_column:
+            return "outcome rate"
+        label = str(target_column).replace("_", " ").lower()
+        if "return" in label:
+            return "return rate"
+        if "convert" in label:
+            return "conversion rate"
+        if "churn" in label:
+            return "churn rate"
+        if "fraud" in label:
+            return "fraud rate"
+        if "cancel" in label:
+            return "cancellation rate"
+        if "default" in label:
+            return "default rate"
+        return f"{label} rate"
+
+    about = context.get("dataset_about")
+    question = context.get("business_question")
+    focus = context.get("focus")
+    notes = context.get("additional_notes")
+
+    def compact_subject(text: str | None) -> str:
+        if not text:
+            return "this data"
+        cleaned = " ".join(str(text).split())
+        lowered = cleaned.lower()
+        if "online retail" in lowered:
+            return "these online retail purchases"
+        if len(cleaned) > 90:
+            cleaned = cleaned[:90].rsplit(" ", 1)[0]
+        return cleaned.rstrip(".,;:") or "this data"
+
+    subject = compact_subject(about)
+
+    category_patterns = sorted(
+        (stats.get("category_patterns") or {}).items(),
+        key=lambda item: (
+            relevance(item[0]),
+            item[1].get("leader_gap_pct_points", 0),
+            item[1].get("leader_share_pct", 0),
+        ),
+        reverse=True,
     )
-    for col, rng in stats.get("date_range", {}).items():
-        parts.append(f"The time window in '{col}' runs from {rng['from']} to {rng['to']}.")
-    for col, s in list(stats.get("numeric", {}).items())[:3]:
-        parts.append(
-            f"For '{col}', the typical value is around {s['mean']:,}, "
-            f"with values ranging from {s['min']:,} to {s['max']:,}."
+    trend = stats.get("trend")
+    missing = stats.get("missing_patterns") or {}
+    target = stats.get("target_analysis") or {}
+    numeric = sorted(
+        (stats.get("numeric") or {}).items(),
+        key=lambda item: (
+            relevance(item[0]),
+            item[1].get("spread_pct_of_mean") or 0,
+        ),
+        reverse=True,
+    )
+    date_ranges = list((stats.get("date_range") or {}).items())
+
+    target_col = target.get("target_column")
+    outcome_name = outcome_label(target_col)
+    outcome_rate_name = outcome_rate_label(target_col)
+    target_segments = target.get("segment_signals") or []
+    target_volume = target.get("volume_signals") or []
+    target_numeric = target.get("numeric_signals") or []
+    overall_target_rate = target.get("positive_rate_pct")
+    top_category_relevance = relevance(category_patterns[0][0]) if category_patterns else -1
+    top_numeric_relevance = relevance(numeric[0][0]) if numeric else -1
+
+    main_takeaway = None
+    if target_segments:
+        top = target_segments[0]
+        main_takeaway = (
+            f"The clearest high-rate signal in {subject} is {top['column']}: "
+            f"{top['group']} has an unusually high {outcome_rate_name} at {share_text(top['target_rate_pct'])}."
         )
-    for col, pattern in stats.get("category_patterns", {}).items():
-        if not pattern:
-            continue
-        leader = pattern["leader"]
-        share = pattern["leader_share_pct"]
-        gap = pattern["leader_gap_pct_points"]
-        if pattern.get("runner_up") is not None:
+    elif target_numeric:
+        top = target_numeric[0]
+        main_takeaway = (
+            f"The clearest high-rate signal in {subject} is {top['column']}: "
+            f"the {top['band']} values show the highest {outcome_rate_name} at {share_text(top['target_rate_pct'])}."
+        )
+    elif numeric and top_numeric_relevance > top_category_relevance:
+        col, values = numeric[0]
+        spread = values.get("spread_pct_of_mean")
+        if spread and spread >= 80:
+            main_takeaway = (
+                f"The clearest pattern in {subject} is that {col} varies a lot, "
+                "which suggests the picture is not the same across all purchases or customers."
+            )
+    if main_takeaway is None and category_patterns:
+        col, pattern = category_patterns[0]
+        main_takeaway = (
+            f"The clearest pattern in {subject} is concentration: "
+            f"{pattern['leader']} leads {col} at {share_text(pattern['leader_share_pct'])}."
+        )
+    elif main_takeaway is None and trend:
+        direction = "grew" if trend["direction"] == "up" else "fell" if trend["direction"] == "down" else "stayed broadly stable"
+        main_takeaway = (
+            f"The clearest pattern in {subject} is change over time: "
+            f"{trend['metric']} {direction}."
+        )
+    elif main_takeaway is None and numeric:
+        col, values = numeric[0]
+        if values.get("spread_pct_of_mean") and values["spread_pct_of_mean"] >= 100:
+            main_takeaway = (
+                f"The clearest pattern in {subject} is wide variation in {col}, "
+                "which suggests not all purchases or customers behave the same way."
+            )
+    if main_takeaway is None:
+        main_takeaway = f"The clearest pattern in {subject} is that it contains several distinct customer and purchase groups worth comparing."
+
+    parts = []
+    if question:
+        parts.append(
+            f"To answer the business question, {main_takeaway[0].lower()}{main_takeaway[1:]}"
+        )
+    else:
+        parts.append(main_takeaway)
+
+    if overall_target_rate is not None:
+        parts.append(
+            f"Overall, {outcome_name} account for {share_text(overall_target_rate)} of the total."
+        )
+
+    if target_segments:
+        top = target_segments[0]
+        parts.append(
+            f"One of the clearest patterns appears in {top['column']}: {top['group']} has a noticeably higher {outcome_rate_name} at {share_text(top['target_rate_pct'])}."
+        )
+        if len(target_segments) > 1:
+            second = target_segments[1]
             parts.append(
-                f"In '{col}', {leader} is clearly leading at {share}% of rows, "
-                f"{gap} percentage points ahead of {pattern['runner_up']}."
+                f"Another clear pattern appears in {second['column']}, where {second['group']} also stands out with a higher-than-usual {outcome_rate_name}."
+            )
+
+    if target_volume:
+        top = target_volume[0]
+        parts.append(
+            f"In terms of scale, the biggest concentration sits in {top['group']} within {top['column']}, so that area likely carries the heaviest operational burden."
+        )
+        if (
+            target_segments
+            and top["column"] == target_segments[0]["column"]
+            and top["group"] == target_segments[0]["group"]
+        ):
+            parts.append(
+                "In this case, the highest-rate segment is also one of the largest contributors by volume."
             )
         else:
+            related_rate_column = None
+            for signal in target_segments:
+                if signal["column"] != top["column"]:
+                    related_rate_column = signal["column"]
+                    break
+            if related_rate_column:
+                related_volume = next(
+                    (
+                        signal for signal in target_volume
+                        if signal["column"] == related_rate_column
+                    ),
+                    None,
+                )
+                if related_volume is not None:
+                    parts.append(
+                        f"Within {related_volume['column']}, the largest share of cases comes from {related_volume['group']}."
+                    )
+
+    if target_numeric:
+        top = target_numeric[0]
+        parts.append(
+            f"There is also a noticeable pattern in {top['column']}, especially in the {top['band']} range, where the {outcome_rate_name} is higher than usual."
+        )
+        if len(target_numeric) > 1:
+            second = target_numeric[1]
             parts.append(
-                f"In '{col}', {leader} accounts for {share}% of rows."
+                f"A similar but smaller pattern appears in {second['column']}, especially in the {second['band']} range."
             )
-    trend = stats.get("trend")
+
+    if (
+        not target_segments
+        and not target_numeric
+        and numeric
+        and top_numeric_relevance > top_category_relevance
+    ):
+        col, values = numeric[0]
+        if values.get("spread_pct_of_mean") and values["spread_pct_of_mean"] >= 80:
+            parts.append(
+                f"{col} changes noticeably across the data, so it is unlikely that one simple rule explains every case."
+            )
+
+    if not target_segments and category_patterns:
+        col, pattern = category_patterns[0]
+        sentence = (
+            f"In {col}, {pattern['leader']} is the largest group at "
+            f"{share_text(pattern['leader_share_pct'])}."
+        )
+        if pattern.get("runner_up") is not None:
+            sentence += (
+                f" The next largest group is {pattern['runner_up']}, so the mix is not evenly spread."
+            )
+        if pattern.get("top_3_share_pct") and pattern["top_3_share_pct"] < 95:
+            sentence += (
+                f" The top three groups together make up {share_text(pattern['top_3_share_pct'])}."
+            )
+        parts.append(sentence)
+
     if trend:
         pct = abs(trend["second_half_vs_first_half_pct"])
         if trend["direction"] == "flat":
             parts.append(
-                f"'{trend['metric']}' stayed roughly flat ({pct}% change) in "
-                f"the later part of the period compared with the earlier part."
+                f"Across the time period, {trend['metric']} stayed fairly steady."
             )
         else:
             parts.append(
-                f"'{trend['metric']}' moved {trend['direction']} by {pct}% in "
-                f"the later part of the period compared with the earlier part."
+                f"Across the time period, {trend['metric']} moved clearly {trend['direction']}."
             )
-    missing = stats.get("missing_patterns") or {}
+    elif date_ranges:
+        col, rng = date_ranges[0]
+        parts.append(
+            f"The available time coverage for {col} runs from {rng['from']} to {rng['to']}."
+        )
+
     if missing:
-        top_missing = next(iter(missing.items()))
+        col, info = next(iter(missing.items()))
+        if info["pct"] >= 99:
+            parts.append(
+                f"One important blind spot is {col}: it is blank in essentially every row."
+            )
+        elif info["pct"] >= 1 or info.get("count", 0) >= 5:
+            parts.append(
+                f"One caution point is {col}, which is blank in about {info['pct']:.0f}% of rows."
+            )
+
+    if focus:
         parts.append(
-            f"One caution point is '{top_missing[0]}', where "
-            f"{top_missing[1]['pct']}% of rows are blank."
+            f"Taken together, these patterns are the clearest signals for {focus.lower().rstrip('.')}"
         )
-    elif stats.get("missing_values"):
-        parts.append(
-            "Some fields contain missing values, so the visible patterns should "
-            "be read with that in mind."
+
+    if notes:
+        compact_notes = " ".join(str(notes).split())
+        if len(compact_notes) > 140:
+            compact_notes = compact_notes[:140].rsplit(" ", 1)[0] + "…"
+        parts.append(f"In practical terms, keep in mind: {compact_notes}")
+
+    close = "This matters because it highlights where the business should look first."
+    if question:
+        close = (
+            "This helps answer where return pressure is coming from, what seems "
+            "to be associated with it, and which customers, products, or order "
+            "conditions are most worth reviewing first."
         )
-    if context and context.get("additional_notes"):
-        parts.append(f"Context for reading this: {context['additional_notes']}")
+    elif focus:
+        close = (
+            f"This matters because it shows where to focus next on {focus}."
+        )
+    parts.append(close)
+
     return " ".join(parts)
 
 
@@ -520,12 +1027,15 @@ def fallback_summary(stats: dict, context: dict | None = None) -> str:
 # Live intents: create, modify, remove, filter, undo, reset, answer_question,
 # clarify, refuse. Unknown intents are coerced to a refusal.
 
-ASSISTANT_INTENTS_LIVE = ("create", "modify", "remove", "filter", "undo",
+ASSISTANT_INTENTS_LIVE = ("create", "modify", "remove", "show", "filter", "undo",
                           "reset", "answer_question", "clarify", "refuse")
 _KPI_AGG_NAMES = ["count", "sum", "average", "median", "min", "max"]
 _FILTER_OPS = ["equals", "not_equals", "in", "not_in",
                "greater_than", "less_than"]
 _QUERY_AGGS = ["sum", "average", "median", "min", "max", "count"]
+_CHART_SORTS = ["value_desc", "value_asc", "label_asc", "label_desc"]
+_CHART_ORIENTATIONS = ["horizontal", "vertical"]
+_LINE_TIME_GRAINS = ["auto", "day", "week", "month", "quarter"]
 
 _ASSISTANT_SYSTEM = (
     "You are ClearSheet's dashboard assistant. The user controls and questions "
@@ -539,7 +1049,14 @@ _ASSISTANT_SYSTEM = (
     "create — add a chart or scorecard. spec is ONE of:\n"
     '  {"kind": "chart", "type": "line"|"bar"|"scatter"|"histogram", '
     '"x": string, "y": string or null (null only for histogram), '
-    '"agg": "sum"|"mean"|"count", "title": string (short)}\n'
+    '"agg": "sum"|"mean"|"count", "title": string (short), optional '
+    '"bin_count": int for histograms, optional "sort": '
+    + json.dumps(_CHART_SORTS)
+    + ', optional "top_n": int, optional "orientation": '
+    + json.dumps(_CHART_ORIENTATIONS)
+    + ', optional "time_grain": '
+    + json.dumps(_LINE_TIME_GRAINS)
+    + "}\n"
     '  {"kind": "scorecard", "column": string (number column), '
     '"agg": ' + json.dumps(_KPI_AGG_NAMES) + ', "label": string} '
     '(e.g. "scorecard for total conversions" -> {"kind": "scorecard", '
@@ -548,15 +1065,20 @@ _ASSISTANT_SYSTEM = (
     "scatter, one number -> histogram)\n"
     'modify — change an existing chart. spec: {"target_id": string (must '
     'exactly match a dashboard chart id), "changes": object with any of '
-    'type/x/y/agg/title}. Scorecards cannot be modified yet — refuse those.\n'
+    'type/x/y/agg/title/bin_count/sort/top_n/orientation/time_grain}. '
+    'Scorecards cannot be modified yet — refuse those.\n'
     'remove — hide an element. spec: {"target_id": string (chart or '
     "scorecard id)}. If a reference like 'the line chart' matches several "
     "elements, use intent clarify and list the matching titles instead of "
     "guessing.\n"
+    'show — show a hidden chart or scorecard again. spec: {"target_id": '
+    "string (chart or scorecard id)}.\n"
     'filter — narrow the WHOLE dashboard. spec: {"column": string, "op": '
     + json.dumps(_FILTER_OPS) + ', "value": scalar, or list for in/not_in}. '
     "For a year on a date column use op equals with the year number "
     '(e.g. {"column": "date", "op": "equals", "value": 2026}).\n'
+    "If the user is changing an existing filter on the same column, replace "
+    "the old filter instead of stacking a second one.\n"
     'undo — revert the most recent assistant action. spec: null.\n'
     'reset — spec: {"what": "filters"} to clear all filters or '
     '{"what": "dashboard"} to restore the dashboard to its approved state.\n'
@@ -586,6 +1108,16 @@ def _columns_refusal(name, types) -> dict:
     return {"intent": "refuse", "spec": None,
             "message": (f"I couldn't find a column called '{name}' in this "
                         f"data. Available columns: {cols}.")}
+
+
+def _assistant_fallback(message: str | None = None) -> dict:
+    return {
+        "intent": "refuse",
+        "spec": None,
+        "message": message
+        or ("I couldn't turn that into a safe dashboard action. Try naming "
+            "the chart or column more directly, or use the sidebar controls."),
+    }
 
 
 def _check_filter_spec(spec, types) -> dict | None:
@@ -622,8 +1154,9 @@ def assistant_turn(
     ids = identifiers or set()
     fallback = {
         "intent": "refuse", "spec": None,
-        "message": ("Sorry — I couldn't process that just now. Please try "
-                    "rephrasing, or use the manual controls in the sidebar."),
+        "message": structured_ai_failure_message() if not _structured_ai_available()
+        else ("Sorry — I couldn't process that just now. Try rephrasing more "
+              "directly, or use the manual controls in the sidebar."),
     }
     if not settings.available or not message.strip():
         return fallback
@@ -635,9 +1168,16 @@ def assistant_turn(
         "history": (history or [])[-8:],
         "user_message": message.strip()[:400],
     }
-    result = _chat_json(settings, _ASSISTANT_SYSTEM, json.dumps(payload))
+    result = _chat_json(
+        settings,
+        _ASSISTANT_SYSTEM,
+        json.dumps(payload),
+        timeout_seconds=AI_ASSISTANT_TIMEOUT_SECONDS,
+        retries=AI_ASSISTANT_MAX_RETRIES,
+        cooldown_seconds=AI_ASSISTANT_FAILURE_COOLDOWN_SECONDS,
+    )
     if not isinstance(result, dict):
-        return fallback
+        return _assistant_fallback(structured_ai_failure_message())
 
     intent = result.get("intent")
     chat_message = str(result.get("message") or "").strip()[:500]
@@ -665,29 +1205,80 @@ def assistant_turn(
             bad = (spec or {}).get("column") if isinstance(spec, dict) else None
             if bad is not None and bad not in types:
                 return _columns_refusal(bad, types)
-            return fallback
+            return _assistant_fallback(
+                "I understood that as a filter request, but I couldn't turn "
+                "it into a valid filter."
+            )
         return {"intent": "filter", "spec": clean,
                 "message": chat_message or "Filter applied."}
 
     if intent == "remove":
         if not isinstance(spec, dict) or spec.get("target_id") not in valid_ids:
-            return fallback
+            return _assistant_fallback(
+                "I couldn't match that to a visible chart or scorecard on the dashboard."
+            )
         return {"intent": "remove", "spec": {"target_id": spec["target_id"]},
                 "message": chat_message or "Removed it."}
 
+    if intent == "show":
+        if not isinstance(spec, dict) or spec.get("target_id") not in valid_ids:
+            return _assistant_fallback(
+                "I couldn't match that to a chart or scorecard I can show again."
+            )
+        return {"intent": "show", "spec": {"target_id": spec["target_id"]},
+                "message": chat_message or "Showing it again."}
+
     if intent == "modify":
         if not isinstance(spec, dict) or spec.get("target_id") not in valid_ids:
-            return fallback
+            return _assistant_fallback(
+                "I couldn't tell which chart you wanted to change."
+            )
         changes = spec.get("changes")
         if not isinstance(changes, dict) or not changes:
-            return fallback
+            return _assistant_fallback(
+                "I understood that as a chart change, but I couldn't extract the actual change."
+            )
         allowed = {k: v for k, v in changes.items()
-                   if k in ("type", "x", "y", "agg", "title")}
+                   if k in (
+                       "type", "x", "y", "agg", "title", "bin_count", "sort",
+                       "top_n", "orientation", "time_grain",
+                   )}
+        if "agg" in allowed:
+            raw_agg = str(allowed["agg"] or "").lower()
+            allowed["agg"] = _CHART_AGG_SYNONYMS.get(raw_agg, raw_agg)
         for key in ("x", "y"):
             if key in allowed and allowed[key] is not None and allowed[key] not in types:
-                return fallback
+                return _columns_refusal(allowed[key], types)
+        if "sort" in allowed and allowed["sort"] not in _CHART_SORTS:
+            return _assistant_fallback(
+                "I can sort charts by value or label, ascending or descending."
+            )
+        if "orientation" in allowed and allowed["orientation"] not in _CHART_ORIENTATIONS:
+            return _assistant_fallback(
+                "I can switch bar charts between horizontal and vertical."
+            )
+        if "time_grain" in allowed and allowed["time_grain"] not in _LINE_TIME_GRAINS:
+            return _assistant_fallback(
+                "I can group line charts by day, week, month, quarter, or leave them on auto."
+            )
+        if "bin_count" in allowed:
+            try:
+                allowed["bin_count"] = int(allowed["bin_count"])
+            except (TypeError, ValueError):
+                return _assistant_fallback(
+                    "Histogram bin counts need to be a whole number."
+                )
+        if "top_n" in allowed:
+            try:
+                allowed["top_n"] = int(allowed["top_n"])
+            except (TypeError, ValueError):
+                return _assistant_fallback(
+                    "Top N needs to be a whole number."
+                )
         if not allowed:
-            return fallback
+            return _assistant_fallback(
+                "I understood the chart reference, but not the specific change."
+            )
         return {"intent": "modify",
                 "spec": {"target_id": spec["target_id"], "changes": allowed},
                 "message": chat_message or "Updated the chart."}
@@ -719,7 +1310,7 @@ def assistant_turn(
 
     if intent == "create":
         if not isinstance(spec, dict):
-            return fallback
+            return _assistant_fallback()
         kind = spec.get("kind")
         if kind == "chart":
             raw_agg = str(spec.get("agg") or "sum").lower()
@@ -731,6 +1322,21 @@ def assistant_turn(
                 return _columns_refusal(clean["x"], types)
             if clean["y"] is not None and clean["y"] not in types:
                 return _columns_refusal(clean["y"], types)
+            if spec.get("sort") in _CHART_SORTS:
+                clean["sort"] = spec.get("sort")
+            if spec.get("orientation") in _CHART_ORIENTATIONS:
+                clean["orientation"] = spec.get("orientation")
+            if spec.get("time_grain") in _LINE_TIME_GRAINS:
+                clean["time_grain"] = spec.get("time_grain")
+            try:
+                if spec.get("bin_count") is not None:
+                    clean["bin_count"] = int(spec.get("bin_count"))
+                if spec.get("top_n") is not None:
+                    clean["top_n"] = int(spec.get("top_n"))
+            except (TypeError, ValueError):
+                return _assistant_fallback(
+                    "I could not use the requested chart setting because one of the numeric options was invalid."
+                )
             # Never sum/average an identifier — count rows in each group instead.
             if clean["y"] in ids and clean["agg"] in ("sum", "mean"):
                 clean["y"] = None
